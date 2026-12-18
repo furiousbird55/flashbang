@@ -76,11 +76,15 @@ fn row(
 ) -> gtk::Box {
     let row = gtk::Box::new(Orientation::Horizontal, 12);
     row.add_css_class("card");
-    let icon = gtk::Image::from_icon_name(icon);
-    icon.set_pixel_size(24);
-    icon.set_margin_start(16);
-    row.append(&icon);
     let column = gtk::Box::new(Orientation::Vertical, 4);
+    if gtk::IconTheme::for_display(&row.display()).has_icon(icon) {
+        let icon = gtk::Image::from_icon_name(icon);
+        icon.set_pixel_size(24);
+        icon.set_margin_start(16);
+        row.append(&icon);
+    } else {
+        column.set_margin_start(16);
+    }
     column.set_margin_top(14);
     column.set_margin_bottom(14);
     let caption = label(title);
@@ -109,7 +113,7 @@ impl Ui {
             .margin_top(20)
             .margin_bottom(24)
             .build();
-        let image_name = label("No image selected");
+        let image_name = label("Drop an image here or choose a file");
         let choose = gtk::Button::with_mnemonic("_Choose…");
         content.append(&row(
             "media-optical-symbolic",
@@ -181,6 +185,24 @@ impl Ui {
             progress,
             flash,
         });
+        let drop = gtk::DropTarget::new(gio::File::static_type(), gtk::gdk::DragAction::COPY);
+        drop.connect_drop(glib::clone!(
+            #[weak]
+            ui,
+            #[upgrade_or]
+            false,
+            move |_, value, _, _| {
+                let Ok(file) = value.get::<gio::File>() else {
+                    return false;
+                };
+                if ui.busy.get() {
+                    return false;
+                }
+                ui.select_image(Some(file));
+                true
+            }
+        ));
+        content.add_controller(drop);
         ui.choose.connect_clicked(glib::clone!(
             #[weak]
             ui,
@@ -205,10 +227,8 @@ impl Ui {
     }
 
     fn selected(&self) -> Option<Disk> {
-        self.disks
-            .borrow()
-            .get(self.drives.selected() as usize)
-            .cloned()
+        let index = (self.drives.selected() as usize).checked_sub(1)?;
+        self.disks.borrow().get(index).cloned()
     }
 
     fn update(&self) {
@@ -234,9 +254,11 @@ impl Ui {
             self.status
                 .set_label(&format!("{}  ·  {}", disk.path, format_size(disk.size)));
             self.flash.set_sensitive(decision.allowed());
-        } else {
+        } else if self.disks.borrow().is_empty() {
             self.hint
                 .set_label("Connect a removable drive and refresh.");
+        } else {
+            self.hint.set_label("Choose the drive to overwrite.");
         }
     }
 
@@ -254,23 +276,38 @@ impl Ui {
                 Ok(disks) => (disks.into_iter().filter(|d| d.rm).collect::<Vec<_>>(), None),
                 Err(message) => (vec![], Some(message)),
             };
-            let mut labels: Vec<_> = disks
-                .iter()
-                .map(|d| format!("{} · {} · {}", d.label(), format_size(d.size), d.path))
-                .collect();
-            if labels.is_empty() {
-                labels.push("No removable drives".into());
-            }
-            ui.disks.replace(disks);
-            let names: Vec<_> = labels.iter().map(String::as_str).collect();
-            ui.drives.set_model(Some(&gtk::StringList::new(&names)));
-            ui.drives.set_selected(0);
+            ui.set_disks(disks);
             ui.scanning.set(false);
             ui.update();
             if let Some(message) = error {
                 ui.hint.set_label(&message);
             }
         });
+    }
+
+    fn set_disks(&self, disks: Vec<Disk>) {
+        let previous = self.selected();
+        let selection = match previous {
+            Some(old) => disks
+                .iter()
+                .position(|d| d.path == old.path && d.sequence == old.sequence)
+                .map_or(0, |i| i + 1),
+            None => usize::from(disks.len() == 1),
+        };
+        let mut labels = vec![if disks.is_empty() {
+            "No removable drives".to_owned()
+        } else {
+            "Select a drive…".to_owned()
+        }];
+        labels.extend(
+            disks
+                .iter()
+                .map(|d| format!("{} · {} · {}", d.label(), format_size(d.size), d.path)),
+        );
+        self.disks.replace(disks);
+        let names: Vec<_> = labels.iter().map(String::as_str).collect();
+        self.drives.set_model(Some(&gtk::StringList::new(&names)));
+        self.drives.set_selected(selection as u32);
     }
 
     fn pick(self: &Rc<Self>) {
@@ -296,30 +333,33 @@ impl Ui {
             if response != gtk::ResponseType::Accept || ui.busy.get() {
                 return;
             }
-            let image = dialog
-                .file()
-                .and_then(|f| f.path())
-                .ok_or_else(|| "Choose a local file.".to_owned())
-                .and_then(inspect_image);
-            match image {
-                Ok(image) => {
-                    ui.image_name.set_label(&format!(
-                        "{} · {}",
-                        image.file_name_label(),
-                        format_size(image.size_bytes)
-                    ));
-                    ui.image_name
-                        .set_tooltip_text(Some(&image.path.to_string_lossy()));
-                    ui.image.replace(Some(image));
-                }
-                Err(message) => {
-                    ui.image_name.set_label(&message);
-                    ui.image_name.set_tooltip_text(None);
-                    ui.image.replace(None);
-                }
-            }
-            ui.update();
+            ui.select_image(dialog.file());
         });
+    }
+
+    fn select_image(&self, file: Option<gio::File>) {
+        let image = file
+            .and_then(|f| f.path())
+            .ok_or_else(|| "Choose a local file.".to_owned())
+            .and_then(inspect_image);
+        match image {
+            Ok(image) => {
+                self.image_name.set_label(&format!(
+                    "{} · {}",
+                    image.file_name_label(),
+                    format_size(image.size_bytes)
+                ));
+                self.image_name
+                    .set_tooltip_text(Some(&image.path.to_string_lossy()));
+                self.image.replace(Some(image));
+            }
+            Err(message) => {
+                self.image_name.set_label(&message);
+                self.image_name.set_tooltip_text(None);
+                self.image.replace(None);
+            }
+        }
+        self.update();
     }
 
     fn confirm(self: &Rc<Self>) {
@@ -445,8 +485,15 @@ mod tests {
         )
         .unwrap();
         disk.sequence = Some(7);
-        ui.disks.replace(vec![disk]);
-        ui.image.replace(Some(inspect_image("Cargo.toml").unwrap()));
+        ui.set_disks(vec![disk.clone(), disk.clone()]);
+        ui.select_image(Some(gio::File::for_path("Cargo.toml")));
+        assert!(!ui.flash.is_sensitive());
+        ui.drives.set_selected(1);
+        assert!(ui.flash.is_sensitive());
+        disk.sequence = Some(8);
+        ui.set_disks(vec![disk]);
+        assert!(!ui.flash.is_sensitive());
+        ui.drives.set_selected(1);
         ui.update();
         assert!(ui.flash.is_sensitive());
         ui.disks.borrow_mut()[0].ro = true;

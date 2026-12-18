@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -134,6 +135,15 @@ struct Output {
 }
 
 pub fn discover_disks() -> Result<Vec<Disk>, String> {
+    // Bracket lsblk with sequence reads. A new disk at a recycled path must
+    // never inherit the old disk's model, capacity or removable flag.
+    let before: HashMap<_, _> = fs::read_dir("/sys/block")
+        .map_err(|e| format!("Cannot inspect block devices: {e}"))?
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with("loop"))
+        .filter_map(|name| disk_sequence(&name).map(|seq| (name, seq)))
+        .collect();
     let output = Command::new("/usr/bin/lsblk")
         .args([
             "--json",
@@ -155,7 +165,8 @@ pub fn discover_disks() -> Result<Vec<Disk>, String> {
     parsed.blockdevices.retain(|d| d.kind == "disk");
     for disk in &mut parsed.blockdevices {
         if disk.rm {
-            disk.sequence = disk_sequence(&disk.name);
+            disk.sequence =
+                disk_sequence(&disk.name).filter(|seq| before.get(&disk.name) == Some(seq));
         }
     }
     Ok(parsed.blockdevices)

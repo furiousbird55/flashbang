@@ -2,7 +2,7 @@ name: Linux checks
 
 on:
   push:
-    branches: [main, 'development/**']
+    branches: [main]
   pull_request:
     branches: [main]
 
@@ -54,7 +54,7 @@ jobs:
       - name: Install build and display dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev xvfb xauth imagemagick
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev xvfb xauth imagemagick adwaita-icon-theme fonts-cantarell
           rustup default stable
           rustup component add clippy
       - run: cargo test --locked --all-targets
@@ -72,7 +72,7 @@ jobs:
             kill -0 "$pid"
             import -window root -trim +repage flashbang.png
           '
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: gtk-preview
           path: flashbang.png

@@ -10,7 +10,7 @@ This README describes the source tree. Published AppImages may have an older int
 
 ## Flash a drive
 
-1. Choose a local, uncompressed `.iso`, `.img` or `.raw` image intended for direct disk writing. Use the publisher’s checksum to check the download.
+1. Drop a file onto the window or choose a local, uncompressed `.iso`, `.img` or `.raw` image intended for direct disk writing. Use the publisher’s checksum to check the download.
 2. Connect the drive and refresh. Check the model, capacity and device path. Flashbang only offers whole disks that Linux reports as removable.
 3. Enable **Verify after writing** for a full readback of the image area. It takes extra time and checks that the bytes match the source, not whether the image boots.
 4. Choose **Flash**, review the destination, then **Erase and Flash**. Authenticate in the system prompt. Only the helper runs elevated.

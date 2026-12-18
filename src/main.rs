@@ -134,6 +134,10 @@ fn run() -> Result<(), String> {
 }
 
 fn report(event: Progress) {
+    if event.bytes_per_second == 0 {
+        let _ = writeln!(io::stdout().lock(), "{}", event.stage.label());
+        return;
+    }
     let _ = writeln!(
         io::stdout().lock(),
         "{}  {}%  {}/{}  {}/s",
