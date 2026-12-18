@@ -1,668 +1,531 @@
-// FLASHBANG_GUI_PKEXEC_FLASH_V1
+#[path = "gui/helper.rs"]
+mod helper;
 
 use adw::prelude::*;
-use flashbang::devices::{FlashDecision, discover_disks};
-use flashbang::format::format_size;
-use flashbang::images::inspect_image;
-use gtk::glib::{self, ControlFlow};
-use gtk::{Align, Orientation};
-use std::cell::RefCell;
-use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use flashbang::devices::{Disk, discover_disks};
+use flashbang::flash::Progress;
+use flashbang::format::{format_size, format_time};
+use flashbang::images::{ImageFile, inspect_image};
+use gtk::{Orientation, gio, glib};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::thread;
 use std::time::Duration;
-use std::{env, fs};
 
-const APP_ID: &str = "io.github.furiousbird55.Flashbang";
-
-#[derive(Debug, Clone)]
-struct DeviceChoice {
-    path: String,
-    label: String,
-}
-
-#[derive(Debug, Default)]
-struct GuiState {
-    selected_image_path: Option<PathBuf>,
-    selected_image_size_bytes: Option<u64>,
-    device_choices: Vec<DeviceChoice>,
-    selected_device_path: Option<String>,
-}
-
-#[derive(Debug)]
-enum GuiFlashMessage {
-    Status(String),
-    Progress { phase: String, percent: f64 },
-    Finished(Result<(), String>),
-}
-
-fn main() -> gtk::glib::ExitCode {
-    let app = adw::Application::builder().application_id(APP_ID).build();
-
-    app.connect_activate(build_ui);
+fn main() -> glib::ExitCode {
+    let app = adw::Application::builder()
+        .application_id("io.github.furiousbird55.Flashbang")
+        .build();
+    app.connect_activate(|app| {
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("Flashbang")
+            .default_width(540)
+            .build();
+        let ui = Ui::build(&window);
+        ui.scan();
+        window.connect_close_request(move |_| {
+            if ui.busy.get() {
+                ui.hint
+                    .set_label("Keep Flashbang open until the drive is ready.");
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        window.present();
+    });
     app.run()
 }
 
-fn build_ui(app: &adw::Application) {
-    let state = Rc::new(RefCell::new(GuiState::default()));
-
-    let title = gtk::Label::builder()
-        .label("Flashbang")
-        .halign(Align::Start)
-        .build();
-    title.add_css_class("title-1");
-
-    let subtitle = gtk::Label::builder()
-        .label("A small Linux USB image flasher that does not need to be a whole circus.")
-        .halign(Align::Start)
-        .wrap(true)
-        .build();
-    subtitle.add_css_class("dim-label");
-
-    let image_label = gtk::Label::builder()
-        .label("No image selected")
-        .halign(Align::Start)
-        .hexpand(true)
-        .ellipsize(gtk::pango::EllipsizeMode::Middle)
-        .build();
-
-    let choose_image_button = gtk::Button::with_label("Choose image");
-
-    let device_label = gtk::Label::builder()
-        .label("No target device selected")
-        .halign(Align::Start)
-        .hexpand(true)
-        .ellipsize(gtk::pango::EllipsizeMode::Middle)
-        .build();
-
-    let refresh_devices_button = gtk::Button::with_label("Refresh devices");
-
-    let device_dropdown = gtk::DropDown::from_strings(&["No removable devices found"]);
-    device_dropdown.set_sensitive(false);
-    device_dropdown.set_hexpand(true);
-
-    let verify_checkbox = gtk::CheckButton::with_label("Verify after flashing");
-    verify_checkbox.set_active(false);
-
-    let progress_bar = gtk::ProgressBar::new();
-    progress_bar.set_show_text(true);
-    progress_bar.set_text(Some("Idle"));
-
-    let flash_button = gtk::Button::with_label("Flash");
-    flash_button.add_css_class("suggested-action");
-    flash_button.set_sensitive(false);
-
-    let image_row = gtk::Box::new(Orientation::Horizontal, 12);
-    image_row.append(&choose_image_button);
-    image_row.append(&image_label);
-
-    let device_row = gtk::Box::new(Orientation::Horizontal, 12);
-    device_row.append(&refresh_devices_button);
-    device_row.append(&device_dropdown);
-
-    let button_row = gtk::Box::new(Orientation::Horizontal, 12);
-    button_row.set_halign(Align::End);
-    button_row.append(&flash_button);
-
-    let content = gtk::Box::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(16)
-        .margin_top(24)
-        .margin_bottom(24)
-        .margin_start(24)
-        .margin_end(24)
-        .build();
-
-    content.append(&title);
-    content.append(&subtitle);
-    content.append(&image_row);
-    content.append(&device_row);
-    content.append(&device_label);
-    content.append(&verify_checkbox);
-    content.append(&progress_bar);
-    content.append(&button_row);
-
-    let header = adw::HeaderBar::new();
-    let window_title = adw::WindowTitle::new("Flashbang", "USB image flasher");
-    header.set_title_widget(Some(&window_title));
-
-    let shell = gtk::Box::new(Orientation::Vertical, 0);
-    shell.append(&header);
-    shell.append(&content);
-
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("Flashbang")
-        .default_width(640)
-        .default_height(460)
-        .build();
-
-    window.set_content(Some(&shell));
-
-    connect_choose_image_button(
-        &choose_image_button,
-        &window,
-        &image_label,
-        &progress_bar,
-        &flash_button,
-        state.clone(),
-    );
-
-    connect_device_dropdown(
-        &device_dropdown,
-        &device_label,
-        &flash_button,
-        state.clone(),
-    );
-
-    connect_refresh_devices_button(
-        &refresh_devices_button,
-        &device_dropdown,
-        &device_label,
-        &flash_button,
-        state.clone(),
-    );
-
-    connect_flash_button(
-        &flash_button,
-        &progress_bar,
-        &verify_checkbox,
-        state.clone(),
-    );
-
-    refresh_device_choices(&device_dropdown, &device_label, &flash_button, &state);
-
-    window.present();
+struct Ui {
+    window: glib::WeakRef<adw::ApplicationWindow>,
+    image: RefCell<Option<ImageFile>>,
+    disks: RefCell<Vec<Disk>>,
+    busy: Cell<bool>,
+    scanning: Cell<bool>,
+    image_name: gtk::Label,
+    choose: gtk::Button,
+    drives: gtk::DropDown,
+    refresh: gtk::Button,
+    verify: gtk::Switch,
+    hint: gtk::Label,
+    status: gtk::Label,
+    progress: gtk::ProgressBar,
+    flash: gtk::Button,
 }
 
-fn connect_choose_image_button(
-    choose_image_button: &gtk::Button,
-    window: &adw::ApplicationWindow,
-    image_label: &gtk::Label,
-    progress_bar: &gtk::ProgressBar,
-    flash_button: &gtk::Button,
-    state: Rc<RefCell<GuiState>>,
-) {
-    let window = window.clone();
-    let image_label = image_label.clone();
-    let progress_bar = progress_bar.clone();
-    let flash_button = flash_button.clone();
+fn label(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::Middle)
+        .build()
+}
 
-    choose_image_button.connect_clicked(move |_| {
+fn row(
+    icon: &str,
+    title: &str,
+    child: &impl IsA<gtk::Widget>,
+    action: &impl IsA<gtk::Widget>,
+) -> gtk::Box {
+    let row = gtk::Box::new(Orientation::Horizontal, 12);
+    row.add_css_class("card");
+    let column = gtk::Box::new(Orientation::Vertical, 4);
+    if gtk::IconTheme::for_display(&row.display()).has_icon(icon) {
+        let icon = gtk::Image::from_icon_name(icon);
+        icon.set_pixel_size(24);
+        icon.set_margin_start(16);
+        row.append(&icon);
+    } else {
+        column.set_margin_start(16);
+    }
+    column.set_margin_top(14);
+    column.set_margin_bottom(14);
+    let caption = label(title);
+    caption.add_css_class("heading");
+    column.append(&caption);
+    column.append(child);
+    row.append(&column);
+    action.set_valign(gtk::Align::Center);
+    action.set_margin_end(14);
+    row.append(action);
+    row
+}
+
+impl Ui {
+    fn build(window: &adw::ApplicationWindow) -> Rc<Self> {
+        let header = adw::HeaderBar::new();
+        header.set_title_widget(Some(&adw::WindowTitle::new(
+            "Flashbang",
+            "USB image flasher",
+        )));
+        let content = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(12)
+            .margin_start(24)
+            .margin_end(24)
+            .margin_top(20)
+            .margin_bottom(24)
+            .build();
+        let image_name = label("Drop an image here or choose a file");
+        let choose = gtk::Button::with_mnemonic("_Choose…");
+        content.append(&row(
+            "media-optical-symbolic",
+            "Disk image",
+            &image_name,
+            &choose,
+        ));
+
+        let drives = gtk::DropDown::from_strings(&["Scanning…"]);
+        drives.set_hexpand(true);
+        drives.add_css_class("flat");
+        drives.set_tooltip_text(Some("Select the removable drive to overwrite"));
+        let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+        refresh.set_tooltip_text(Some("Refresh drives"));
+        content.append(&row(
+            "drive-removable-media-symbolic",
+            "Destination",
+            &drives,
+            &refresh,
+        ));
+
+        let verify = gtk::Switch::new();
+        verify.set_tooltip_text(Some("Verify after writing"));
+        let detail = label("Read back and compare every image byte");
+        detail.add_css_class("dim-label");
+        content.append(&row(
+            "emblem-ok-symbolic",
+            "Verify after writing",
+            &detail,
+            &verify,
+        ));
+
+        let hint = label("");
+        hint.set_ellipsize(gtk::pango::EllipsizeMode::None);
+        hint.set_wrap(true);
+        hint.set_max_width_chars(55);
+        hint.set_margin_top(6);
+        let progress = gtk::ProgressBar::new();
+        let bottom = gtk::Box::new(Orientation::Horizontal, 12);
+        let status = label("");
+        status.add_css_class("dim-label");
+        let flash = gtk::Button::with_mnemonic("_Flash…");
+        flash.add_css_class("suggested-action");
+        flash.add_css_class("pill");
+        flash.set_sensitive(false);
+        bottom.append(&status);
+        bottom.append(&flash);
+        content.append(&hint);
+        content.append(&progress);
+        content.append(&bottom);
+
+        let shell = gtk::Box::new(Orientation::Vertical, 0);
+        shell.append(&header);
+        shell.append(&content);
+        window.set_content(Some(&shell));
+        let ui = Rc::new(Self {
+            window: window.downgrade(),
+            image: RefCell::default(),
+            disks: RefCell::default(),
+            busy: Cell::new(false),
+            scanning: Cell::new(false),
+            image_name,
+            choose,
+            drives,
+            refresh,
+            verify,
+            hint,
+            status,
+            progress,
+            flash,
+        });
+        let drop = gtk::DropTarget::new(gio::File::static_type(), gtk::gdk::DragAction::COPY);
+        drop.connect_drop(glib::clone!(
+            #[weak]
+            ui,
+            #[upgrade_or]
+            false,
+            move |_, value, _, _| {
+                let Ok(file) = value.get::<gio::File>() else {
+                    return false;
+                };
+                if ui.busy.get() {
+                    return false;
+                }
+                ui.select_image(Some(file));
+                true
+            }
+        ));
+        content.add_controller(drop);
+        ui.choose.connect_clicked(glib::clone!(
+            #[weak]
+            ui,
+            move |_| ui.pick()
+        ));
+        ui.refresh.connect_clicked(glib::clone!(
+            #[weak]
+            ui,
+            move |_| ui.scan()
+        ));
+        ui.drives.connect_selected_notify(glib::clone!(
+            #[weak]
+            ui,
+            move |_| ui.update()
+        ));
+        ui.flash.connect_clicked(glib::clone!(
+            #[weak]
+            ui,
+            move |_| ui.confirm()
+        ));
+        ui
+    }
+
+    fn selected(&self) -> Option<Disk> {
+        let index = (self.drives.selected() as usize).checked_sub(1)?;
+        self.disks.borrow().get(index).cloned()
+    }
+
+    fn update(&self) {
+        let idle = !self.busy.get();
+        let ready = idle && !self.scanning.get();
+        self.choose.set_sensitive(idle);
+        self.verify.set_sensitive(idle);
+        self.refresh.set_sensitive(ready);
+        self.drives
+            .set_sensitive(ready && !self.disks.borrow().is_empty());
+        self.flash.set_sensitive(false);
+        if !idle {
+            return;
+        }
+        self.progress.set_fraction(0.0);
+        self.status.set_label("");
+        if self.scanning.get() {
+            self.hint.set_label("Scanning removable drives…");
+        } else if let Some(disk) = self.selected() {
+            let size = self.image.borrow().as_ref().map(|image| image.size_bytes);
+            let decision = disk.decision(size);
+            self.hint.set_label(decision.label());
+            self.status
+                .set_label(&format!("{}  ·  {}", disk.path, format_size(disk.size)));
+            self.flash.set_sensitive(decision.allowed());
+        } else if self.disks.borrow().is_empty() {
+            self.hint
+                .set_label("Connect a removable drive and refresh.");
+        } else {
+            self.hint.set_label("Choose the drive to overwrite.");
+        }
+    }
+
+    fn scan(self: &Rc<Self>) {
+        if self.busy.get() || self.scanning.replace(true) {
+            return;
+        }
+        self.update();
+        let ui = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(discover_disks)
+                .await
+                .unwrap_or_else(|_| Err("Device scan interrupted.".into()));
+            let (disks, error) = match result {
+                Ok(disks) => (disks.into_iter().filter(|d| d.rm).collect::<Vec<_>>(), None),
+                Err(message) => (vec![], Some(message)),
+            };
+            ui.set_disks(disks);
+            ui.scanning.set(false);
+            ui.update();
+            if let Some(message) = error {
+                ui.hint.set_label(&message);
+            }
+        });
+    }
+
+    fn set_disks(&self, disks: Vec<Disk>) {
+        // Position zero is always a prompt. Even a single drive needs an
+        // explicit choice after each scan.
+        let mut labels = vec![if disks.is_empty() {
+            "No removable drives".to_owned()
+        } else {
+            "Select a drive…".to_owned()
+        }];
+        labels.extend(
+            disks
+                .iter()
+                .map(|d| format!("{} · {} · {}", d.label(), format_size(d.size), d.path)),
+        );
+        self.disks.replace(disks);
+        let names: Vec<_> = labels.iter().map(String::as_str).collect();
+        self.drives.set_model(Some(&gtk::StringList::new(&names)));
+        self.drives.set_selected(0);
+    }
+
+    fn pick(self: &Rc<Self>) {
         let dialog = gtk::FileChooserNative::new(
-            Some("Choose image"),
-            Some(&window),
+            Some("Choose a disk image"),
+            self.window.upgrade().as_ref(),
             gtk::FileChooserAction::Open,
             Some("Open"),
             Some("Cancel"),
         );
-
-        let iso_filter = gtk::FileFilter::new();
-        iso_filter.set_name(Some("Disk images"));
-        iso_filter.add_pattern("*.iso");
-        iso_filter.add_pattern("*.img");
-        iso_filter.add_pattern("*.raw");
-        dialog.add_filter(&iso_filter);
-
-        let all_filter = gtk::FileFilter::new();
-        all_filter.set_name(Some("All files"));
-        all_filter.add_pattern("*");
-        dialog.add_filter(&all_filter);
-
-        let state = state.clone();
-        let image_label = image_label.clone();
-        let progress_bar = progress_bar.clone();
-        let flash_button = flash_button.clone();
-
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Disk images"));
+        for pattern in ["*.iso", "*.img", "*.raw", "*.ISO", "*.IMG", "*.RAW"] {
+            filter.add_pattern(pattern);
+        }
+        dialog.add_filter(&filter);
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("All files"));
+        all.add_pattern("*");
+        dialog.add_filter(&all);
+        let ui = self.clone();
         dialog.run_async(move |dialog, response| {
-            if response == gtk::ResponseType::Accept {
-                let Some(file) = dialog.file() else {
-                    return;
-                };
-
-                let Some(path) = file.path() else {
-                    image_label.set_label("Could not read selected file path");
-                    progress_bar.set_text(Some("Image selection failed"));
-                    return;
-                };
-
-                match inspect_image(&path) {
-                    Ok(image) => {
-                        let label = format!(
-                            "{} — {}",
-                            image.file_name_label(),
-                            format_size(image.size_bytes)
-                        );
-
-                        image_label.set_label(&label);
-                        progress_bar.set_fraction(0.0);
-                        progress_bar.set_text(Some("Image selected"));
-
-                        {
-                            let mut state = state.borrow_mut();
-                            state.selected_image_path = Some(image.path.clone());
-                            state.selected_image_size_bytes = Some(image.size_bytes);
-                        }
-
-                        update_flash_button(&flash_button, &state);
-                    }
-                    Err(error) => {
-                        image_label.set_label(&format!("Image error: {error}"));
-                        progress_bar.set_text(Some("Image selection failed"));
-
-                        {
-                            let mut state = state.borrow_mut();
-                            state.selected_image_path = None;
-                            state.selected_image_size_bytes = None;
-                        }
-
-                        update_flash_button(&flash_button, &state);
-                    }
-                }
+            if response != gtk::ResponseType::Accept || ui.busy.get() {
+                return;
             }
+            ui.select_image(dialog.file());
         });
-    });
-}
+    }
 
-fn connect_device_dropdown(
-    device_dropdown: &gtk::DropDown,
-    device_label: &gtk::Label,
-    flash_button: &gtk::Button,
-    state: Rc<RefCell<GuiState>>,
-) {
-    let device_label = device_label.clone();
-    let flash_button = flash_button.clone();
-
-    device_dropdown.connect_selected_notify(move |dropdown| {
-        let selected_index = dropdown.selected() as usize;
-
-        {
-            let mut state = state.borrow_mut();
-
-            if let Some(choice) = state.device_choices.get(selected_index).cloned() {
-                device_label.set_label(&format!("Selected target: {}", choice.path));
-                state.selected_device_path = Some(choice.path);
-            } else {
-                device_label.set_label("No target device selected");
-                state.selected_device_path = None;
+    fn select_image(&self, file: Option<gio::File>) {
+        let image = file
+            .and_then(|f| f.path())
+            .ok_or_else(|| "Choose a local file.".to_owned())
+            .and_then(inspect_image);
+        match image {
+            Ok(image) => {
+                self.image_name.set_label(&format!(
+                    "{} · {}",
+                    image.file_name_label(),
+                    format_size(image.size_bytes)
+                ));
+                self.image_name
+                    .set_tooltip_text(Some(&image.path.to_string_lossy()));
+                self.image.replace(Some(image));
+            }
+            Err(message) => {
+                self.image_name.set_label(&message);
+                self.image_name.set_tooltip_text(None);
+                self.image.replace(None);
             }
         }
+        self.update();
+    }
 
-        update_flash_button(&flash_button, &state);
-    });
-}
-
-fn connect_refresh_devices_button(
-    refresh_devices_button: &gtk::Button,
-    device_dropdown: &gtk::DropDown,
-    device_label: &gtk::Label,
-    flash_button: &gtk::Button,
-    state: Rc<RefCell<GuiState>>,
-) {
-    let device_dropdown = device_dropdown.clone();
-    let device_label = device_label.clone();
-    let flash_button = flash_button.clone();
-
-    refresh_devices_button.connect_clicked(move |_| {
-        refresh_device_choices(&device_dropdown, &device_label, &flash_button, &state);
-    });
-}
-
-fn connect_flash_button(
-    flash_button: &gtk::Button,
-    progress_bar: &gtk::ProgressBar,
-    verify_checkbox: &gtk::CheckButton,
-    state: Rc<RefCell<GuiState>>,
-) {
-    let button_for_callback = flash_button.clone();
-    let progress_bar_for_callback = progress_bar.clone();
-    let verify_checkbox_for_callback = verify_checkbox.clone();
-
-    flash_button.connect_clicked(move |_| {
-        let (image_path, target_path) = {
-            let state = state.borrow();
-
-            let Some(image_path) = state.selected_image_path.clone() else {
-                progress_bar_for_callback.set_text(Some("Choose an image first"));
-                return;
-            };
-
-            let Some(target_path) = state.selected_device_path.clone() else {
-                progress_bar_for_callback.set_text(Some("Choose a target device first"));
-                return;
-            };
-
-            (image_path, target_path)
+    fn confirm(self: &Rc<Self>) {
+        let (Some(image), Some(disk)) = (self.image.borrow().clone(), self.selected()) else {
+            return;
         };
-
-        if let Err(error) = inspect_image(&image_path) {
-            progress_bar_for_callback.set_text(Some(&format!("Image error: {error}")));
-            return;
-        }
-
-        let verify_after_write = verify_checkbox_for_callback.is_active();
-
-        button_for_callback.set_sensitive(false);
-        progress_bar_for_callback.set_fraction(0.0);
-        progress_bar_for_callback.set_text(Some("Waiting for authentication"));
-
-        let (sender, receiver) = mpsc::channel::<GuiFlashMessage>();
-        let finish_sender = sender.clone();
-
-        thread::spawn(move || {
-            let result = run_privileged_flash_command(
-                &image_path,
-                &target_path,
-                verify_after_write,
-                move |message| {
-                    let _ = sender.send(message);
-                },
-            );
-
-            let _ = finish_sender.send(GuiFlashMessage::Finished(result));
-        });
-
-        watch_flash_messages(&button_for_callback, &progress_bar_for_callback, receiver);
-    });
-}
-
-fn run_privileged_flash_command(
-    image_path: &Path,
-    target_path: &str,
-    verify_after_write: bool,
-    mut send_message: impl FnMut(GuiFlashMessage),
-) -> Result<(), String> {
-    let cli_path = prepare_privileged_cli_helper()?;
-
-    send_message(GuiFlashMessage::Status(
-        "Authentication requested".to_string(),
-    ));
-
-    let mut command = Command::new("pkexec");
-    command
-        .arg(cli_path)
-        .arg(image_path)
-        .arg("--write-device")
-        .arg(target_path)
-        .arg("--yes")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    if verify_after_write {
-        command.arg("--verify");
-    }
-
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("failed to start pkexec: {error}"))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture privileged helper stdout".to_string())?;
-
-    let stderr = child.stderr.take();
-
-    let stderr_thread = stderr.map(|stderr| {
-        thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            let mut collected = String::new();
-
-            for line in reader.lines().map_while(Result::ok) {
-                collected.push_str(&line);
-                collected.push('\n');
-            }
-
-            collected
-        })
-    });
-
-    let reader = BufReader::new(stdout);
-    let mut phase = "Working".to_string();
-
-    for line in reader.lines() {
-        let line =
-            line.map_err(|error| format!("failed to read privileged helper output: {error}"))?;
-
-        if line.contains("Preparing target:") {
-            phase = "Preparing".to_string();
-            send_message(GuiFlashMessage::Status("Preparing target".to_string()));
-        } else if line.contains("Writing image to device:") {
-            phase = "Writing".to_string();
-            send_message(GuiFlashMessage::Status("Writing image".to_string()));
-        } else if line.contains("Verifying written image:") {
-            phase = "Verifying".to_string();
-            send_message(GuiFlashMessage::Status("Verifying image".to_string()));
-        } else if line.contains("Device write complete.") {
-            send_message(GuiFlashMessage::Status("Write complete".to_string()));
-        } else if line.contains("Verification complete") {
-            send_message(GuiFlashMessage::Status("Verification complete".to_string()));
-        } else if line.contains("Flash operation finished.") {
-            send_message(GuiFlashMessage::Status(
-                "Flash operation finished".to_string(),
-            ));
-        }
-
-        if let Some(percent) = parse_progress_percent(&line) {
-            send_message(GuiFlashMessage::Progress {
-                phase: phase.clone(),
-                percent,
-            });
-        }
-    }
-
-    let status = child
-        .wait()
-        .map_err(|error| format!("failed to wait for privileged helper: {error}"))?;
-
-    let stderr_text = match stderr_thread {
-        Some(handle) => handle
-            .join()
-            .unwrap_or_else(|_| "failed to read helper stderr".to_string()),
-        None => String::new(),
-    };
-
-    if status.success() {
-        Ok(())
-    } else if stderr_text.trim().is_empty() {
-        Err(format!("privileged helper exited with status {status}"))
-    } else {
-        Err(stderr_text.trim().to_string())
-    }
-}
-
-fn prepare_privileged_cli_helper() -> Result<PathBuf, String> {
-    let mut bundled_path =
-        env::current_exe().map_err(|error| format!("failed to locate GUI executable: {error}"))?;
-
-    bundled_path.set_file_name("flashbang");
-
-    if !bundled_path.exists() {
-        return Err(format!(
-            "CLI helper was not found at {}. Run: cargo build --bin flashbang --bin flashbang-gui",
-            bundled_path.display()
-        ));
-    }
-
-    let helper_dir = env::temp_dir().join(format!("flashbang-helper-{}", std::process::id()));
-    fs::create_dir_all(&helper_dir)
-        .map_err(|error| format!("failed to create helper directory: {error}"))?;
-
-    let helper_path = helper_dir.join("flashbang");
-
-    fs::copy(&bundled_path, &helper_path).map_err(|error| {
-        format!(
-            "failed to copy CLI helper from {} to {}: {error}",
-            bundled_path.display(),
-            helper_path.display()
-        )
-    })?;
-
-    let mut permissions = fs::metadata(&helper_path)
-        .map_err(|error| format!("failed to read helper permissions: {error}"))?
-        .permissions();
-
-    permissions.set_mode(0o755);
-
-    fs::set_permissions(&helper_path, permissions)
-        .map_err(|error| format!("failed to make helper executable: {error}"))?;
-
-    Ok(helper_path)
-}
-
-fn parse_progress_percent(line: &str) -> Option<f64> {
-    let after_marker = line.split("progress:").nth(1)?;
-    let percent_text = after_marker.split('%').next()?.trim();
-    percent_text.parse::<f64>().ok()
-}
-
-fn watch_flash_messages(
-    flash_button: &gtk::Button,
-    progress_bar: &gtk::ProgressBar,
-    receiver: mpsc::Receiver<GuiFlashMessage>,
-) {
-    let flash_button = flash_button.clone();
-    let progress_bar = progress_bar.clone();
-
-    glib::timeout_add_local(Duration::from_millis(100), move || {
-        let mut operation_finished = false;
-
-        while let Ok(message) = receiver.try_recv() {
-            match message {
-                GuiFlashMessage::Status(status) => {
-                    progress_bar.set_text(Some(&status));
-                }
-                GuiFlashMessage::Progress { phase, percent } => {
-                    progress_bar.set_fraction(percent / 100.0);
-                    progress_bar.set_text(Some(&format!("{phase} {:.0}%", percent)));
-                }
-                GuiFlashMessage::Finished(result) => {
-                    operation_finished = true;
-                    flash_button.set_sensitive(true);
-
-                    match result {
-                        Ok(()) => {
-                            progress_bar.set_fraction(1.0);
-                            progress_bar.set_text(Some("Finished"));
-                        }
-                        Err(error) => {
-                            progress_bar.set_fraction(0.0);
-                            progress_bar.set_text(Some(&format!("Failed: {error}")));
-                        }
-                    }
-                }
-            }
-        }
-
-        if operation_finished {
-            ControlFlow::Break
-        } else {
-            ControlFlow::Continue
-        }
-    });
-}
-
-fn refresh_device_choices(
-    device_dropdown: &gtk::DropDown,
-    device_label: &gtk::Label,
-    flash_button: &gtk::Button,
-    state: &Rc<RefCell<GuiState>>,
-) {
-    let disks = match discover_disks() {
-        Ok(disks) => disks,
-        Err(error) => {
-            set_device_dropdown_labels(device_dropdown, &["Device scan failed"]);
-            device_dropdown.set_sensitive(false);
-            device_label.set_label(&format!("Device scan failed: {error}"));
-
-            {
-                let mut state = state.borrow_mut();
-                state.device_choices.clear();
-                state.selected_device_path = None;
-            }
-
-            update_flash_button(flash_button, state);
-            return;
-        }
-    };
-
-    let choices: Vec<DeviceChoice> = disks
-        .into_iter()
-        .filter(|disk| disk.flash_decision(None) != FlashDecision::HiddenByDefault)
-        .map(|disk| {
-            let preparation = if disk.mounted_filesystems().is_empty() {
-                "ready"
-            } else {
-                "will unmount"
-            };
-
-            let label = format!(
-                "{} — {} — {} ({})",
-                disk.model_label(),
-                disk.path,
-                format_size(disk.size_bytes),
-                preparation
-            );
-
-            DeviceChoice {
-                path: disk.path,
-                label,
-            }
-        })
-        .collect();
-
-    if choices.is_empty() {
-        set_device_dropdown_labels(device_dropdown, &["No removable devices found"]);
-        device_dropdown.set_sensitive(false);
-        device_label.set_label("No target device selected");
-
+        if self.busy.get()
+            || self.scanning.get()
+            || !disk.decision(Some(image.size_bytes)).allowed()
         {
-            let mut state = state.borrow_mut();
-            state.device_choices.clear();
-            state.selected_device_path = None;
+            return;
         }
-
-        update_flash_button(flash_button, state);
-        return;
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let dialog = gtk::MessageDialog::builder()
+            .transient_for(&window)
+            .modal(true)
+            .destroy_with_parent(true)
+            .message_type(gtk::MessageType::Warning)
+            .text("Erase this drive?")
+            .secondary_text(format!(
+                "{}\n{} · {}\n\nAll data on this drive will be lost. Flashbang will write {} ({}).",
+                disk.label(),
+                disk.path,
+                format_size(disk.size),
+                image.file_name_label(),
+                format_size(image.size_bytes)
+            ))
+            .build();
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        let erase = dialog.add_button("Erase and Flash", gtk::ResponseType::Accept);
+        erase.add_css_class("destructive-action");
+        dialog.set_default_response(gtk::ResponseType::Cancel);
+        let ui = self.clone();
+        dialog.run_async(move |dialog, response| {
+            dialog.close();
+            if response == gtk::ResponseType::Accept && !ui.busy.replace(true) {
+                ui.start(image, disk);
+            }
+        });
     }
 
-    let labels: Vec<String> = choices.iter().map(|choice| choice.label.clone()).collect();
-    let label_refs: Vec<&str> = labels.iter().map(|label| label.as_str()).collect();
+    fn start(self: &Rc<Self>, image: ImageFile, disk: Disk) {
+        self.update();
+        self.progress.set_fraction(0.0);
+        self.hint.set_label("Waiting for authentication…");
+        self.status.set_label(&disk.path);
+        let verify = self.verify.is_active();
+        let (tx, rx) = mpsc::channel();
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let task = gio::spawn_blocking(move || {
+                helper::run(image, disk, verify, |event| {
+                    let _ = tx.send(event);
+                })
+            });
+            let watcher = ui.clone();
+            let timer = glib::timeout_add_local(Duration::from_millis(100), move || {
+                if let Some(event) = rx.try_iter().last() {
+                    watcher.show_progress(event);
+                }
+                glib::ControlFlow::Continue
+            });
+            let result = task
+                .await
+                .unwrap_or_else(|_| Err("Flash worker interrupted.".into()));
+            timer.remove();
+            ui.busy.set(false);
+            ui.update();
+            match result {
+                Ok(()) => {
+                    ui.progress.set_fraction(1.0);
+                    ui.hint.set_label(if verify {
+                        "Image written and verified."
+                    } else {
+                        "Image written and synced."
+                    });
+                }
+                Err(error) => {
+                    ui.hint.set_label(&error);
+                }
+            }
+        });
+    }
 
-    set_device_dropdown_labels(device_dropdown, &label_refs);
-    device_dropdown.set_sensitive(true);
-    device_dropdown.set_selected(0);
-
-    {
-        let mut state = state.borrow_mut();
-        state.device_choices = choices;
-        state.selected_device_path = state
-            .device_choices
-            .first()
-            .map(|choice| choice.path.clone());
-
-        if let Some(path) = &state.selected_device_path {
-            device_label.set_label(&format!("Selected target: {path}"));
+    fn show_progress(&self, event: Progress) {
+        self.progress.set_fraction(event.percent() as f64 / 100.0);
+        self.hint
+            .set_label(&format!("{} · {}%", event.stage.label(), event.percent()));
+        if event.bytes_per_second > 0 {
+            let eta = event
+                .total
+                .saturating_sub(event.done)
+                .div_ceil(event.bytes_per_second);
+            self.status.set_label(&format!(
+                "{}/s · {} left",
+                format_size(event.bytes_per_second),
+                format_time(eta)
+            ));
         } else {
-            device_label.set_label("No target device selected");
+            self.status.set_label("");
         }
     }
-
-    update_flash_button(flash_button, state);
 }
 
-fn set_device_dropdown_labels(device_dropdown: &gtk::DropDown, labels: &[&str]) {
-    let string_list = gtk::StringList::new(labels);
-    device_dropdown.set_model(Some(&string_list));
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flashbang::flash::Stage;
 
-fn update_flash_button(flash_button: &gtk::Button, state: &Rc<RefCell<GuiState>>) {
-    let state = state.borrow();
-
-    flash_button
-        .set_sensitive(state.selected_image_path.is_some() && state.selected_device_path.is_some());
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn controls_follow_drive_and_transfer_state() {
+        adw::init().unwrap();
+        let window = adw::ApplicationWindow::builder().build();
+        let ui = Ui::build(&window);
+        ui.update();
+        assert!(!ui.flash.is_sensitive());
+        let mut disk: Disk = serde_json::from_str(
+            r#"{"name":"test","path":"/dev/test","maj:min":"0:0","type":"disk",
+                "size":4096,"rm":true,"ro":false,"mountpoints":[null]}"#,
+        )
+        .unwrap();
+        disk.sequence = Some(7);
+        ui.set_disks(vec![disk.clone()]);
+        ui.select_image(Some(gio::File::for_path("Cargo.toml")));
+        assert!(ui.selected().is_none());
+        assert!(!ui.flash.is_sensitive());
+        ui.set_disks(vec![disk.clone(), disk.clone()]);
+        assert!(!ui.flash.is_sensitive());
+        ui.drives.set_selected(1);
+        assert!(ui.flash.is_sensitive());
+        ui.confirm();
+        let dialog = gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::MessageDialog>().ok())
+            .expect("erase confirmation");
+        assert!(dialog.is_modal());
+        dialog.response(gtk::ResponseType::Cancel);
+        assert!(!ui.busy.get());
+        disk.sequence = Some(8);
+        ui.set_disks(vec![disk]);
+        assert!(!ui.flash.is_sensitive());
+        ui.drives.set_selected(1);
+        ui.update();
+        assert!(ui.flash.is_sensitive());
+        ui.disks.borrow_mut()[0].ro = true;
+        ui.update();
+        assert!(!ui.flash.is_sensitive());
+        ui.disks.borrow_mut()[0].ro = false;
+        ui.disks.borrow_mut()[0].size = 1;
+        ui.update();
+        assert!(!ui.flash.is_sensitive());
+        ui.disks.borrow_mut()[0].size = 4096;
+        ui.busy.set(true);
+        ui.update();
+        assert!(!ui.flash.is_sensitive());
+        assert!(!ui.drives.is_sensitive());
+        assert!(!ui.verify.is_sensitive());
+        assert!(!ui.choose.is_sensitive());
+        assert!(!ui.refresh.is_sensitive());
+        ui.show_progress(Progress {
+            stage: Stage::Writing,
+            done: 1024,
+            total: 4096,
+            bytes_per_second: 1024,
+        });
+        assert_eq!(ui.progress.fraction(), 0.25);
+        assert!(ui.status.label().contains("3 s left"));
+        ui.busy.set(false);
+        ui.update();
+        assert!(ui.flash.is_sensitive());
+    }
 }

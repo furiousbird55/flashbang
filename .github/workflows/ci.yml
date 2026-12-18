@@ -1,0 +1,79 @@
+name: Linux checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test without GTK
+        run: |
+          cargo test --locked --no-default-features
+          cargo build --locked --no-default-features --release --bin flashbang
+          target/release/flashbang
+          ls -lh target/release/flashbang
+      - name: Check release copy and verification
+        run: |
+          dd if=/dev/urandom of=image.img bs=1M count=32
+          /usr/bin/time -v target/release/flashbang image.img --copy-to copy.img --verify
+          cmp image.img copy.img
+      - name: Check formatting
+        if: always()
+        run: |
+          cargo fmt --all
+          git diff --exit-code
+
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: never
+      GTK_A11Y: none
+      GSK_RENDERER: cairo
+      G_DEBUG: fatal-criticals
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install build and display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev xvfb xauth imagemagick adwaita-icon-theme librsvg2-common fonts-cantarell
+          rustup default stable
+          rustup component add clippy
+      - run: cargo test --locked --all-targets
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked --bins
+      - name: Exercise GTK controls
+        run: xvfb-run -a dbus-run-session -- cargo test --locked --bin flashbang-gui -- --ignored
+      - name: Capture GTK startup
+        run: |
+          xvfb-run -a dbus-run-session -- bash -euc '
+            target/debug/flashbang-gui &
+            pid=$!
+            trap "kill $pid" EXIT
+            sleep 3
+            kill -0 "$pid"
+            import -window root -trim +repage flashbang.png
+          '
+      - uses: actions/upload-artifact@v6
+        with:
+          name: gtk-preview
+          path: flashbang.png
+          retention-days: 7

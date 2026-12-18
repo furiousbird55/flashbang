@@ -1,466 +1,150 @@
-// FLASHBANG_MAIN_USING_FLASH_WORKFLOW_V1
-
-use flashbang::devices::{Disk, DiskChild, FlashDecision, discover_disks};
-use flashbang::flash::{FlashEvent, FlashRequest, flash_image_to_device};
+use flashbang::devices::discover_disks;
+use flashbang::flash::{Progress, Target, copy_to_file, flash_device};
 use flashbang::format::format_size;
 use flashbang::images::{ImageFile, inspect_image};
-use flashbang::writer::{WritePlan, build_write_plan, write_image_to_file};
 use std::env;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-enum ReportSection {
-    Ready,
-    NeedsAttention,
-    Hidden,
-}
+const USAGE: &str = "flashbang [IMAGE]
+flashbang IMAGE --copy-to NEW_FILE [--verify]
+flashbang IMAGE --write-device /dev/DEVICE --yes [--verify]
 
-struct ProgramArgs {
-    image: Option<ImageFile>,
-    copy_to: Option<PathBuf>,
-    write_device: Option<String>,
-    assume_yes: bool,
-    verify_after_write: bool,
-}
+With no output option, only list drives and check readiness.
+Writing to a device destroys its contents.";
 
-fn main() {
-    println!("Flashbang device discovery");
-    println!();
-
-    let args = match read_program_args() {
-        Ok(args) => args,
-        Err(error) => {
-            eprintln!("Argument error: {error}");
-            std::process::exit(1);
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
         }
-    };
-
-    if let Some(image) = &args.image {
-        print_image_report(image);
-        println!();
-
-        if let Some(output_path) = &args.copy_to {
-            run_test_copy(image, output_path);
-            println!();
-        }
-    } else {
-        print_usage();
-    }
-
-    let disks = match discover_disks() {
-        Ok(disks) => disks,
-        Err(error) => {
-            eprintln!("Disk discovery error: {error}");
-            std::process::exit(1);
-        }
-    };
-
-    print_disk_report(&disks, args.image.as_ref());
-
-    if let (Some(image), Some(target_path)) = (&args.image, &args.write_device) {
-        println!();
-        run_device_write(image, target_path, args.assume_yes, args.verify_after_write);
     }
 }
 
-fn print_usage() {
-    println!("No image selected.");
-    println!("Tip:");
-    println!("  cargo run -- /path/to/image.iso");
-    println!();
-    println!("Test copy mode:");
-    println!("  cargo run -- /path/to/image.iso --copy-to /tmp/flashbang-test.img");
-    println!();
-    println!("Device write mode:");
-    println!("  sudo ./target/debug/flashbang /path/to/image.iso --write-device /dev/sdX --yes");
-    println!();
-    println!("Device write with verification:");
-    println!(
-        "  sudo ./target/debug/flashbang /path/to/image.iso --write-device /dev/sdX --yes --verify"
-    );
-    println!();
-}
-
-fn read_program_args() -> Result<ProgramArgs, String> {
-    let mut raw_args = env::args_os().skip(1);
-
-    let mut image_path: Option<PathBuf> = None;
-    let mut copy_to: Option<PathBuf> = None;
-    let mut write_device: Option<String> = None;
-    let mut assume_yes = false;
-    let mut verify_after_write = false;
-
-    while let Some(arg) = raw_args.next() {
-        if arg == "--copy-to" {
-            let Some(path) = raw_args.next() else {
-                return Err("--copy-to needs an output path".to_string());
-            };
-
-            copy_to = Some(PathBuf::from(path));
-        } else if arg == "--write-device" {
-            let Some(path) = raw_args.next() else {
-                return Err("--write-device needs a target device path".to_string());
-            };
-
-            write_device = Some(path.to_string_lossy().to_string());
-        } else if arg == "--yes" || arg == "-y" {
-            assume_yes = true;
-        } else if arg == "--verify" {
-            verify_after_write = true;
-        } else if image_path.is_none() {
-            image_path = Some(PathBuf::from(arg));
-        } else {
-            return Err(format!(
-                "unexpected argument: {}",
-                PathBuf::from(arg).display()
-            ));
+fn run() -> Result<(), String> {
+    let mut args = env::args_os().skip(1);
+    let mut image = None;
+    let mut output = None;
+    let mut device = None;
+    let mut yes = false;
+    let mut verify = false;
+    let mut expected = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            Some("--yes" | "-y") => yes = true,
+            Some("--verify") => verify = true,
+            Some("--copy-to") if output.is_none() => {
+                output = Some(PathBuf::from(args.next().ok_or(USAGE)?));
+            }
+            Some("--write-device") if device.is_none() => {
+                device = Some(args.next().ok_or(USAGE)?.into_string().map_err(|_| USAGE)?);
+            }
+            Some("--gui") if expected.is_none() => {
+                let mut number = || args.next()?.to_str()?.parse::<u64>().ok();
+                expected = Some((
+                    number().ok_or(USAGE)?,
+                    number().ok_or(USAGE)?,
+                    args.next().ok_or(USAGE)?.into_string().map_err(|_| USAGE)?,
+                ));
+            }
+            _ if image.is_none() && !arg.to_string_lossy().starts_with('-') => {
+                image = Some(inspect_image(arg)?);
+            }
+            _ => return Err(USAGE.into()),
         }
     }
 
-    if copy_to.is_some() && write_device.is_some() {
-        return Err("use either --copy-to or --write-device, not both".to_string());
-    }
-
-    if verify_after_write && write_device.is_none() {
-        return Err("--verify requires --write-device".to_string());
-    }
-
-    let image = match image_path {
-        Some(path) => Some(inspect_image(path)?),
-        None => None,
-    };
-
-    if copy_to.is_some() && image.is_none() {
-        return Err("--copy-to requires an image path".to_string());
-    }
-
-    if write_device.is_some() && image.is_none() {
-        return Err("--write-device requires an image path".to_string());
-    }
-
-    Ok(ProgramArgs {
-        image,
-        copy_to,
-        write_device,
-        assume_yes,
-        verify_after_write,
-    })
-}
-
-fn run_test_copy(image: &ImageFile, output_path: &PathBuf) {
-    println!("Test copy:");
-    println!(
-        "- writing {} to {}",
-        image.file_name_label(),
-        output_path.display()
-    );
-
-    let mut last_printed_percent = 0_u64;
-
-    let result = write_image_to_file(image, output_path, |progress| {
-        print_progress(
-            progress.percent(),
-            progress.bytes_written,
-            progress.total_bytes,
-            &mut last_printed_percent,
+    if let Some((seq, size, stamp)) = expected {
+        if image.is_some() || output.is_some() || !yes {
+            return Err(USAGE.into());
+        }
+        // The unprivileged GUI opened this file. Never resolve a user-supplied
+        // image path as root or require a second password prompt for verification.
+        let source = File::from(
+            io::stdin()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?,
         );
-    });
-
-    match result {
-        Ok(()) => println!("  result: test copy complete"),
-        Err(error) => {
-            eprintln!("  result: test copy failed: {error}");
-            std::process::exit(1);
+        let image = ImageFile::from_handle(Path::new("image"), &source)?;
+        if image.stamp() != stamp {
+            return Err("Image changed before authentication completed.".into());
         }
-    }
-}
-
-fn run_device_write(
-    image: &ImageFile,
-    target_path: &str,
-    assume_yes: bool,
-    verify_after_write: bool,
-) {
-    println!("Device write requested:");
-    println!("- image: {}", image.file_name_label());
-    println!("- target: {target_path}");
-    println!(
-        "- verify after write: {}",
-        if verify_after_write { "yes" } else { "no" }
-    );
-
-    if !assume_yes {
-        eprintln!("Error: refusing to write without --yes.");
-        eprintln!("Re-run with:");
-        eprintln!(
-            "  sudo ./target/debug/flashbang {} --write-device {target_path} --yes",
-            image.path.display()
-        );
-        std::process::exit(1);
+        let target = Target {
+            path: device.as_deref().ok_or(USAGE)?,
+            sequence: Some(seq),
+            size: Some(size),
+        };
+        return flash_device(&image, source, target, verify, |event| {
+            let _ = writeln!(
+                io::stdout().lock(),
+                "{}",
+                serde_json::to_string(&event).unwrap()
+            );
+        });
     }
 
-    let request = FlashRequest {
-        image: image.clone(),
-        target_path: target_path.to_string(),
-        verify_after_write,
-    };
-
-    let mut last_write_percent = 0_u64;
-    let mut last_verify_percent = 0_u64;
-    let mut printed_writing_header = false;
-    let mut printed_verifying_header = false;
-
-    let result = flash_image_to_device(request, |event| match event {
-        FlashEvent::PlanBuilt {
-            target_path,
-            target_model,
-            target_size_bytes,
-            decision,
-            execution_mode,
-            verify_after_write,
-        } => {
-            println!("- confirmed target: {target_path}");
-            println!("- target model: {target_model}");
-            println!("- target size: {}", format_size(target_size_bytes));
-            println!("- readiness: {}", decision.label());
-            println!("- execution: {}", execution_mode.label());
-            println!(
-                "- verification: {}",
-                if verify_after_write {
-                    "enabled"
-                } else {
-                    "disabled"
+    match (output, device) {
+        (Some(path), None) if !yes => copy_to_file(&image.ok_or(USAGE)?, &path, verify, report),
+        (None, Some(path)) => {
+            if !yes {
+                return Err("Refusing to overwrite a drive without --yes.".into());
+            }
+            let image = image.ok_or(USAGE)?;
+            let target = Target {
+                path: &path,
+                sequence: None,
+                size: None,
+            };
+            flash_device(&image, image.open_checked()?, target, verify, report)
+        }
+        (None, None) if !verify && !yes => {
+            if let Some(image) = &image {
+                println!(
+                    "{}  {}",
+                    image.path.display(),
+                    format_size(image.size_bytes)
+                );
+            }
+            for disk in discover_disks()? {
+                println!(
+                    "{}  {}  {}  {}",
+                    disk.path,
+                    disk.label(),
+                    format_size(disk.size),
+                    disk.decision(image.as_ref().map(|i| i.size_bytes)).label()
+                );
+                for (device, path) in disk.mounts() {
+                    println!("  {device} at {path}");
                 }
-            );
-        }
-        FlashEvent::Preparing { step_label } => {
-            println!("Preparing target:");
-            println!("- {step_label}");
-        }
-        FlashEvent::PreparationFinished => {
-            println!("Preparation complete.");
-        }
-        FlashEvent::Writing { progress } => {
-            if !printed_writing_header {
-                println!("Writing image to device:");
-                println!("- this will overwrite {target_path}");
-                printed_writing_header = true;
             }
-
-            print_progress(
-                progress.percent(),
-                progress.bytes_written,
-                progress.total_bytes,
-                &mut last_write_percent,
-            );
+            Ok(())
         }
-        FlashEvent::WriteFinished => {
-            println!("Device write complete.");
-        }
-        FlashEvent::Verifying { progress } => {
-            if !printed_verifying_header {
-                println!("Verifying written image:");
-                println!("- comparing image bytes against {target_path}");
-                printed_verifying_header = true;
-            }
-
-            print_progress(
-                progress.percent(),
-                progress.bytes_checked,
-                progress.total_bytes,
-                &mut last_verify_percent,
-            );
-        }
-        FlashEvent::VerifyFinished => {
-            println!("Verification complete: image matches target.");
-        }
-        FlashEvent::Finished => {
-            println!("Flash operation finished.");
-        }
-    });
-
-    if let Err(error) = result {
-        eprintln!("Flash operation failed: {error}");
-        std::process::exit(1);
+        _ => Err(USAGE.into()),
     }
 }
 
-fn print_progress(percent: f64, bytes_done: u64, total_bytes: u64, last_printed_percent: &mut u64) {
-    let percent = percent.floor() as u64;
-
-    if percent >= *last_printed_percent + 10 || percent == 100 {
-        println!(
-            "  progress: {:>3}% ({}/{})",
-            percent,
-            format_size(bytes_done),
-            format_size(total_bytes)
-        );
-
-        *last_printed_percent = percent;
-    }
-}
-
-fn print_image_report(image: &ImageFile) {
-    println!("Selected image:");
-    println!("- {}", image.file_name_label());
-    println!("  path: {}", image.path.display());
-    println!("  size: {}", format_size(image.size_bytes));
-}
-
-fn print_disk_report(disks: &[Disk], image: Option<&ImageFile>) {
-    if disks.is_empty() {
-        println!("No disks found.");
+fn report(event: Progress) {
+    if event.bytes_per_second == 0 {
+        let _ = writeln!(io::stdout().lock(), "{}", event.stage.label());
         return;
     }
-
-    print_section("Ready to flash:", disks, image, ReportSection::Ready);
-    println!();
-
-    print_section(
-        "Needs attention:",
-        disks,
-        image,
-        ReportSection::NeedsAttention,
+    let _ = writeln!(
+        io::stdout().lock(),
+        "{}  {}%  {}/{}  {}/s",
+        event.stage.label(),
+        event.percent(),
+        format_size(event.done),
+        format_size(event.total),
+        format_size(event.bytes_per_second)
     );
-    println!();
-
-    print_section("Hidden by default:", disks, image, ReportSection::Hidden);
-}
-
-fn print_section(title: &str, disks: &[Disk], image: Option<&ImageFile>, section: ReportSection) {
-    println!("{title}");
-
-    let image_size = image.map(|image| image.size_bytes);
-    let mut found_any = false;
-
-    for disk in disks {
-        let decision = disk.flash_decision(image_size);
-
-        let belongs_here = match section {
-            ReportSection::Ready => decision == FlashDecision::ReadyToFlash,
-            ReportSection::NeedsAttention => {
-                decision != FlashDecision::ReadyToFlash
-                    && decision != FlashDecision::HiddenByDefault
-            }
-            ReportSection::Hidden => decision == FlashDecision::HiddenByDefault,
-        };
-
-        if belongs_here {
-            print_disk(disk, image);
-            found_any = true;
-        }
-    }
-
-    if !found_any {
-        println!("  none");
-    }
-}
-
-fn print_disk(disk: &Disk, image: Option<&ImageFile>) {
-    let image_size = image.map(|image| image.size_bytes);
-    let decision = disk.flash_decision(image_size);
-
-    println!();
-    println!("- {}", disk.path);
-    println!("  name: {}", disk.name);
-    println!("  model: {}", disk.model_label());
-    println!("  size: {}", format_size(disk.size_bytes));
-    println!("  transport: {}", disk.transport_label());
-    println!("  removable: {}", yes_no(disk.removable));
-    println!("  read-only: {}", yes_no(disk.read_only));
-    println!("  safety decision: {}", decision.label());
-    println!("  suggested action: {}", decision.suggested_action());
-
-    if let Some(image) = image {
-        if decision != FlashDecision::HiddenByDefault {
-            println!(
-                "  image fits: {}",
-                yes_no(image.fits_in_bytes(disk.size_bytes))
-            );
-
-            let plan = build_write_plan(image, disk);
-            print_write_plan(&plan);
-        }
-    }
-
-    let mounted_filesystems = disk.mounted_filesystems();
-
-    if mounted_filesystems.is_empty() {
-        println!("  contains mounted filesystems: no");
-    } else {
-        println!("  contains mounted filesystems: yes");
-
-        for filesystem in &mounted_filesystems {
-            println!(
-                "    - {} at {}",
-                filesystem.device_path, filesystem.mountpoint
-            );
-        }
-    }
-
-    if !disk.children.is_empty() {
-        println!("  child devices:");
-
-        for child in &disk.children {
-            print_child(child, 4);
-        }
-    }
-}
-
-fn print_write_plan(plan: &WritePlan) {
-    println!("  write plan:");
-    println!("    image: {}", plan.image_name);
-    println!("    image path: {}", plan.image_path.display());
-    println!("    image size: {}", format_size(plan.image_size_bytes));
-    println!("    target: {}", plan.target_path);
-    println!("    target model: {}", plan.target_model);
-    println!("    target size: {}", format_size(plan.target_size_bytes));
-    println!("    readiness: {}", plan.decision.label());
-    println!("    execution: {}", plan.execution_mode.label());
-
-    if plan.preparation_steps.is_empty() {
-        println!("    preparation: none");
-    } else {
-        println!("    preparation:");
-
-        for step in &plan.preparation_steps {
-            println!("      - {}", step.label());
-        }
-    }
-
-    if plan.final_actions.is_empty() {
-        println!("    final actions: none");
-    } else {
-        println!("    final actions:");
-
-        for action in &plan.final_actions {
-            println!("      - {}", action.label());
-        }
-    }
-}
-
-fn print_child(child: &DiskChild, indent: usize) {
-    let padding = " ".repeat(indent);
-
-    println!("{padding}- {}", child.path);
-    println!("{padding}  name: {}", child.name);
-    println!("{padding}  type: {}", child.device_type);
-    println!("{padding}  size: {}", format_size(child.size_bytes));
-
-    if child.mountpoints.is_empty() {
-        println!("{padding}  mounted: no");
-    } else {
-        println!("{padding}  mounted: yes");
-
-        for mountpoint in &child.mountpoints {
-            println!("{padding}    - {mountpoint}");
-        }
-    }
-
-    for nested_child in &child.children {
-        print_child(nested_child, indent + 4);
-    }
-}
-
-fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
 }
