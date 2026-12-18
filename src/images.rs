@@ -40,6 +40,19 @@ impl ImageFile {
         })
     }
 
+    pub fn stamp(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            self.dev,
+            self.ino,
+            self.size_bytes,
+            self.modified.0,
+            self.modified.1,
+            self.changed.0,
+            self.changed.1
+        )
+    }
+
     pub fn open_checked(&self) -> Result<File, String> {
         let file = OpenOptions::new()
             .read(true)
@@ -60,6 +73,8 @@ impl ImageFile {
 
 pub fn inspect_image(path: impl AsRef<Path>) -> Result<ImageFile, String> {
     let path = path.as_ref();
-    let metadata = path.metadata().map_err(|e| format!("Cannot inspect image: {e}"))?;
+    let metadata = path
+        .metadata()
+        .map_err(|e| format!("Cannot inspect image: {e}"))?;
     ImageFile::from_metadata(path, metadata)
 }

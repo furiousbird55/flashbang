@@ -1,176 +1,74 @@
 # Flashbang
 
-**Flashbang** is a small native Linux USB image flasher written in Rust.
+A small native Linux USB image flasher. Choose a disk image, confirm a removable drive, then watch the write, sync and optional byte-for-byte verification in one GTK4/libadwaita window.
 
-It writes `.iso`, `.img`, and `.raw` disk images to removable USB drives with a simple GTK/libadwaita interface, optional verification, and an authentication prompt when flashing.
+**Beta. Flashing destroys data on the selected drive.** Back it up first. A failed or interrupted write can leave a drive unusable until you flash it again. A raw write replaces the image-length prefix of the drive. It does not securely erase the remaining space.
 
-It exists because flashing a USB on Linux should not require a giant Electron app, a terminal spell, or five tabs of “are you sure?".
+[Download released AppImages](https://github.com/furiousbird55/flashbang/releases) · [Testing guide](TESTING.md) · [License](LICENSE)
 
-> **Status:** Beta. Flashbang works, but it is still young. Test carefully, report weirdness, please.
+This README describes the source tree. Published AppImages may have an older interface and fewer safeguards. Build both binaries together to try the latest code.
 
----
+## Flash a drive
 
-<img width="690" height="510" alt="Screenshot From 2026-06-23 00-22-20" src="https://github.com/user-attachments/assets/aedf2555-470d-4afc-897f-6d493506df3c" />
+1. Choose a local, uncompressed `.iso`, `.img` or `.raw` image intended for direct disk writing. Use the publisher’s checksum to check the download.
+2. Connect the drive and refresh. Check the model, capacity and device path. Flashbang only offers whole disks that Linux reports as removable.
+3. Enable **Verify after writing** for a full readback of the image area. It takes extra time and checks that the bytes match the source, not whether the image boots.
+4. Choose **Flash**, review the destination, then **Erase and Flash**. Authenticate in the system prompt. Only the helper runs elevated.
+5. Keep the drive connected through sync and optional verification. After success, eject it using your desktop before unplugging it.
 
+**Windows installer ISOs** need a separate installer creation workflow. Flashbang currently copies raw bytes. Do not rely on it to make a bootable Windows installer.
 
----
+## Drive checks
 
-## Download
+- The GUI checks capacity and read-only state before enabling Flash. The helper rescans and checks the selected disk sequence and size after authentication. It opens the block device exclusively, checks its device number, sequence and capacity, then keeps that handle through verification.
+- Flashbang attempts normal unmounts only beneath `/media/`, `/run/media/` and `/mnt/`. It refuses system mounts, active swap and stacked devices. If a volume is busy, close files and terminals on it. Keep the source image on another drive.
+- If the drive changes or disappears, refresh and check the destination again. Never choose a target based on a remembered device path alone.
+- The GUI displays average throughput and estimated time for the current phase. Buffered writes can run ahead of the hardware. The separate sync phase waits for the OS to complete the write.
 
-Download the latest beta AppImage from the Releases page:
+## Build from source
 
-https://github.com/furiousbird55/flashbang/releases
+Use current stable Rust with Cargo, Linux with disk sequence support (5.15 or newer recommended), util-linux with `lsblk` JSON and `MOUNTPOINTS`, and a desktop Polkit agent. On Ubuntu 24.04 install the native build and runtime dependencies with
 
-Make it executable:
-
-```bash
-chmod +x Flashbang-beta-x86_64.AppImage
-```
-
-Run it:
-
-```bash
-./Flashbang-beta-x86_64.AppImage
-```
-
-When you click **Flash**, Flashbang will ask for authentication before writing to the selected USB drive.
-
----
-
-## Features
-
-- Native GTK/libadwaita GUI
-- Image picker for `.iso`, `.img`, and `.raw` files
-- Removable USB device detection
-- Internal system drives hidden by default
-- Automatic unmounting before writing
-- Lazy unmount fallback when a mounted image is busy
-- Real raw-device writing
-- Progress reporting
-- Optional post-write verification
-- Polkit/pkexec authentication prompt when flashing
-- AppImage beta build
-
----
-
-## Usage
-
-1. Open Flashbang.
-2. Click **Choose image**.
-3. Select an `.iso`, `.img`, or `.raw` file.
-4. Select the target USB device.
-5. Optionally enable **Verify after flashing**.
-6. Click **Flash**.
-7. Authenticate when prompted.
-8. Wait for writing and optional verification to finish.
-
----
-
-## Important warning
-
-Flashbang writes directly to block devices.
-
-That means the selected USB drive will be overwritten. This is the point of the app, but it also means you should double-check the selected target before flashing.
-
-Flashbang hides non-removable/internal drives by default, but beta software is still beta software.
-
----
-
-## Building from source
-
-### Dependencies
-
-On Debian/Ubuntu-based systems:
-
-```bash
-sudo apt install libgtk-4-dev libadwaita-1-dev meson desktop-file-utils gcc gtk-update-icon-cache
-```
-
-Install Rust using rustup:
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
-
-Clone and build:
-
-```bash
+```sh
+sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev util-linux mount pkexec
 git clone https://github.com/furiousbird55/flashbang.git
 cd flashbang
-cargo build --release --bin flashbang --bin flashbang-gui
+cargo build --locked --release --bins
+./target/release/flashbang-gui
 ```
 
-Run the GUI:
+Keep `flashbang` beside `flashbang-gui`. A standalone CLI build skips GTK entirely.
 
-```bash
-cargo run --bin flashbang-gui
+```sh
+cargo build --locked --release --no-default-features --bin flashbang
+./target/release/flashbang --help
 ```
 
-Run the backend CLI directly:
+## CLI
 
-```bash
+List devices and check image fit without writing, or test a verified copy to a **new** regular file. The copy command refuses existing files, symlinks and devices.
+
+```sh
+./target/release/flashbang /path/to/image.iso
+./target/release/flashbang /path/to/image.iso --copy-to ./test-copy.img --verify
+```
+
+For a real flash, replace the placeholder with the whole drive you just checked. **This overwrites the drive without another confirmation.** The CLI selects the disk currently at the supplied path when the command runs.
+
+```sh
 sudo ./target/release/flashbang /path/to/image.iso --write-device /dev/sdX --yes --verify
 ```
 
----
+## Development
 
-## AppImage packaging
+- `src/devices.rs` discovers drives and applies destination rules.
+- `src/images.rs` records file identity and detects changes.
+- `src/flash.rs` handles preparation, device checks, progress, sync and verification.
+- `src/writer.rs` contains bounded copy and comparison routines.
+- `src/main.rs` implements the CLI and the GUI helper protocol.
+- `src/bin/` contains the desktop UI and Polkit launcher.
+- `packaging/` contains the desktop entry and icon.
 
-Flashbang’s beta releases provide an AppImage directly on the GitHub Releases page.
+Next priorities are hardware testing, AppImage validation and a separate Windows installer creation mode. That mode should share drive selection and confirmation while keeping partitioning, file extraction, large installation files and boot testing separate from raw copying.
 
-The packaging files live under `packaging/`. Generated AppImages, AppDirs, and downloaded packaging tools are intentionally not committed to the repository.
-
----
-
-## Project structure
-
-```text
-src/
-  devices.rs              USB/block-device discovery and filtering
-  flash.rs                High-level flash workflow
-  format.rs               Human-readable size formatting
-  images.rs               Image file inspection
-  writer.rs               Writing, syncing, unmounting, verification
-  main.rs                 CLI backend runner
-  bin/flashbang-gui.rs    GTK/libadwaita GUI
-packaging/
-  io.github.furiousbird55.Flashbang.desktop
-  io.github.furiousbird55.Flashbang.svg
-```
-
----
-
-## Roadmap
-
-Short-term:
-
-- Better success/failure messages
-- Confirmation dialog before flashing
-- Cleaner release script
-- Improved AppImage polish
-- Better device details in the GUI
-
-Later:
-
-- Dedicated privileged helper instead of calling the CLI through pkexec
-- More distro testing
-- Additional packaging formats
-- Translations
-- Dark/light visual polish
-- Optional full-device verification modes
-
----
-
-## Why “Flashbang”?
-
-Because it is a flash drive flasher.
-
-Also because naming software is hard, and this one was funny.
-
----
-
-## License
-
-Flashbang is licensed under the **Mozilla Public License 2.0**.
-
-SPDX identifier: `MPL-2.0`
+Licensed under the [Mozilla Public License 2.0](LICENSE).

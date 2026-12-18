@@ -22,12 +22,16 @@ fn main() -> glib::ExitCode {
             return;
         }
         let window = adw::ApplicationWindow::builder()
-            .application(app).title("Flashbang").default_width(540).build();
+            .application(app)
+            .title("Flashbang")
+            .default_width(540)
+            .build();
         let ui = Ui::build(&window);
         ui.scan();
         window.connect_close_request(move |_| {
             if ui.busy.get() {
-                ui.hint.set_label("Keep Flashbang open until the drive is ready.");
+                ui.hint
+                    .set_label("Keep Flashbang open until the drive is ready.");
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -56,11 +60,20 @@ struct Ui {
 }
 
 fn label(text: &str) -> gtk::Label {
-    gtk::Label::builder().label(text).xalign(0.0).hexpand(true)
-        .ellipsize(gtk::pango::EllipsizeMode::Middle).build()
+    gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::Middle)
+        .build()
 }
 
-fn row(icon: &str, title: &str, child: &impl IsA<gtk::Widget>, action: &impl IsA<gtk::Widget>) -> gtk::Box {
+fn row(
+    icon: &str,
+    title: &str,
+    child: &impl IsA<gtk::Widget>,
+    action: &impl IsA<gtk::Widget>,
+) -> gtk::Box {
     let row = gtk::Box::new(Orientation::Horizontal, 12);
     row.add_css_class("card");
     let icon = gtk::Image::from_icon_name(icon);
@@ -84,12 +97,26 @@ fn row(icon: &str, title: &str, child: &impl IsA<gtk::Widget>, action: &impl IsA
 impl Ui {
     fn build(window: &adw::ApplicationWindow) -> Rc<Self> {
         let header = adw::HeaderBar::new();
-        header.set_title_widget(Some(&adw::WindowTitle::new("Flashbang", "USB image flasher")));
-        let content = gtk::Box::builder().orientation(Orientation::Vertical)
-            .spacing(12).margin_start(24).margin_end(24).margin_top(20).margin_bottom(24).build();
+        header.set_title_widget(Some(&adw::WindowTitle::new(
+            "Flashbang",
+            "USB image flasher",
+        )));
+        let content = gtk::Box::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(12)
+            .margin_start(24)
+            .margin_end(24)
+            .margin_top(20)
+            .margin_bottom(24)
+            .build();
         let image_name = label("No image selected");
         let choose = gtk::Button::with_mnemonic("_Choose…");
-        content.append(&row("media-optical-symbolic", "Disk image", &image_name, &choose));
+        content.append(&row(
+            "media-optical-symbolic",
+            "Disk image",
+            &image_name,
+            &choose,
+        ));
 
         let drives = gtk::DropDown::from_strings(&["Scanning…"]);
         drives.set_hexpand(true);
@@ -97,13 +124,23 @@ impl Ui {
         drives.set_tooltip_text(Some("Select the removable drive to overwrite"));
         let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
         refresh.set_tooltip_text(Some("Refresh drives"));
-        content.append(&row("drive-removable-media-symbolic", "Destination", &drives, &refresh));
+        content.append(&row(
+            "drive-removable-media-symbolic",
+            "Destination",
+            &drives,
+            &refresh,
+        ));
 
         let verify = gtk::Switch::new();
         verify.set_tooltip_text(Some("Verify after writing"));
         let detail = label("Read back and compare every image byte");
         detail.add_css_class("dim-label");
-        content.append(&row("emblem-ok-symbolic", "Verify after writing", &detail, &verify));
+        content.append(&row(
+            "emblem-ok-symbolic",
+            "Verify after writing",
+            &detail,
+            &verify,
+        ));
 
         let hint = label("");
         hint.set_ellipsize(gtk::pango::EllipsizeMode::None);
@@ -129,19 +166,49 @@ impl Ui {
         shell.append(&content);
         window.set_content(Some(&shell));
         let ui = Rc::new(Self {
-            window: window.downgrade(), image: RefCell::default(), disks: RefCell::default(),
-            busy: Cell::new(false), scanning: Cell::new(false),
-            image_name, choose, drives, refresh, verify, hint, status, progress, flash,
+            window: window.downgrade(),
+            image: RefCell::default(),
+            disks: RefCell::default(),
+            busy: Cell::new(false),
+            scanning: Cell::new(false),
+            image_name,
+            choose,
+            drives,
+            refresh,
+            verify,
+            hint,
+            status,
+            progress,
+            flash,
         });
-        ui.choose.connect_clicked(glib::clone!(#[weak] ui, move |_| ui.pick()));
-        ui.refresh.connect_clicked(glib::clone!(#[weak] ui, move |_| ui.scan()));
-        ui.drives.connect_selected_notify(glib::clone!(#[weak] ui, move |_| ui.update()));
-        ui.flash.connect_clicked(glib::clone!(#[weak] ui, move |_| ui.confirm()));
+        ui.choose.connect_clicked(glib::clone!(
+            #[weak]
+            ui,
+            move |_| ui.pick()
+        ));
+        ui.refresh.connect_clicked(glib::clone!(
+            #[weak]
+            ui,
+            move |_| ui.scan()
+        ));
+        ui.drives.connect_selected_notify(glib::clone!(
+            #[weak]
+            ui,
+            move |_| ui.update()
+        ));
+        ui.flash.connect_clicked(glib::clone!(
+            #[weak]
+            ui,
+            move |_| ui.confirm()
+        ));
         ui
     }
 
     fn selected(&self) -> Option<Disk> {
-        self.disks.borrow().get(self.drives.selected() as usize).cloned()
+        self.disks
+            .borrow()
+            .get(self.drives.selected() as usize)
+            .cloned()
     }
 
     fn update(&self) {
@@ -150,7 +217,8 @@ impl Ui {
         self.choose.set_sensitive(idle);
         self.verify.set_sensitive(idle);
         self.refresh.set_sensitive(ready);
-        self.drives.set_sensitive(ready && !self.disks.borrow().is_empty());
+        self.drives
+            .set_sensitive(ready && !self.disks.borrow().is_empty());
         self.flash.set_sensitive(false);
         if !idle {
             return;
@@ -163,10 +231,12 @@ impl Ui {
             let size = self.image.borrow().as_ref().map(|image| image.size_bytes);
             let decision = disk.decision(size);
             self.hint.set_label(decision.label());
-            self.status.set_label(&format!("{}  ·  {}", disk.path, format_size(disk.size)));
+            self.status
+                .set_label(&format!("{}  ·  {}", disk.path, format_size(disk.size)));
             self.flash.set_sensitive(decision.allowed());
         } else {
-            self.hint.set_label("Connect a removable drive and refresh.");
+            self.hint
+                .set_label("Connect a removable drive and refresh.");
         }
     }
 
@@ -177,15 +247,17 @@ impl Ui {
         self.update();
         let ui = Rc::clone(self);
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(discover_disks).await
+            let result = gio::spawn_blocking(discover_disks)
+                .await
                 .unwrap_or_else(|_| Err("Device scan interrupted.".into()));
             let (disks, error) = match result {
                 Ok(disks) => (disks.into_iter().filter(|d| d.rm).collect::<Vec<_>>(), None),
                 Err(message) => (vec![], Some(message)),
             };
-            let mut labels: Vec<_> = disks.iter().map(|d| {
-                format!("{} · {} · {}", d.label(), format_size(d.size), d.path)
-            }).collect();
+            let mut labels: Vec<_> = disks
+                .iter()
+                .map(|d| format!("{} · {} · {}", d.label(), format_size(d.size), d.path))
+                .collect();
             if labels.is_empty() {
                 labels.push("No removable drives".into());
             }
@@ -203,8 +275,11 @@ impl Ui {
 
     fn pick(self: &Rc<Self>) {
         let dialog = gtk::FileChooserNative::new(
-            Some("Choose a disk image"), self.window.upgrade().as_ref(),
-            gtk::FileChooserAction::Open, Some("Open"), Some("Cancel"),
+            Some("Choose a disk image"),
+            self.window.upgrade().as_ref(),
+            gtk::FileChooserAction::Open,
+            Some("Open"),
+            Some("Cancel"),
         );
         let filter = gtk::FileFilter::new();
         filter.set_name(Some("Disk images"));
@@ -221,12 +296,20 @@ impl Ui {
             if response != gtk::ResponseType::Accept || ui.busy.get() {
                 return;
             }
-            let image = dialog.file().and_then(|f| f.path())
-                .ok_or_else(|| "Choose a local file.".to_owned()).and_then(inspect_image);
+            let image = dialog
+                .file()
+                .and_then(|f| f.path())
+                .ok_or_else(|| "Choose a local file.".to_owned())
+                .and_then(inspect_image);
             match image {
                 Ok(image) => {
-                    ui.image_name.set_label(&format!("{} · {}", image.file_name_label(), format_size(image.size_bytes)));
-                    ui.image_name.set_tooltip_text(Some(&image.path.to_string_lossy()));
+                    ui.image_name.set_label(&format!(
+                        "{} · {}",
+                        image.file_name_label(),
+                        format_size(image.size_bytes)
+                    ));
+                    ui.image_name
+                        .set_tooltip_text(Some(&image.path.to_string_lossy()));
                     ui.image.replace(Some(image));
                 }
                 Err(message) => {
@@ -240,17 +323,32 @@ impl Ui {
     }
 
     fn confirm(self: &Rc<Self>) {
-        let (Some(image), Some(disk)) = (self.image.borrow().clone(), self.selected()) else { return };
-        if self.busy.get() || self.scanning.get() || !disk.decision(Some(image.size_bytes)).allowed() {
+        let (Some(image), Some(disk)) = (self.image.borrow().clone(), self.selected()) else {
+            return;
+        };
+        if self.busy.get()
+            || self.scanning.get()
+            || !disk.decision(Some(image.size_bytes)).allowed()
+        {
             return;
         }
-        let Some(window) = self.window.upgrade() else { return };
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
         let dialog = gtk::MessageDialog::builder()
-            .transient_for(&window).modal(true).destroy_with_parent(true)
+            .transient_for(&window)
+            .modal(true)
+            .destroy_with_parent(true)
             .message_type(gtk::MessageType::Warning)
             .text("Erase this drive?")
-            .secondary_text(format!("{}\n{} · {}\n\nAll data on this drive will be lost. Flashbang will write {} ({}).",
-                disk.label(), disk.path, format_size(disk.size), image.file_name_label(), format_size(image.size_bytes)))
+            .secondary_text(format!(
+                "{}\n{} · {}\n\nAll data on this drive will be lost. Flashbang will write {} ({}).",
+                disk.label(),
+                disk.path,
+                format_size(disk.size),
+                image.file_name_label(),
+                format_size(image.size_bytes)
+            ))
             .build();
         dialog.add_button("Cancel", gtk::ResponseType::Cancel);
         let erase = dialog.add_button("Erase and Flash", gtk::ResponseType::Accept);
@@ -274,9 +372,11 @@ impl Ui {
         let (tx, rx) = mpsc::channel();
         let ui = self.clone();
         glib::spawn_future_local(async move {
-            let task = gio::spawn_blocking(move || helper::run(image, disk, verify, |event| {
-                let _ = tx.send(event);
-            }));
+            let task = gio::spawn_blocking(move || {
+                helper::run(image, disk, verify, |event| {
+                    let _ = tx.send(event);
+                })
+            });
             let watcher = ui.clone();
             let timer = glib::timeout_add_local(Duration::from_millis(100), move || {
                 if let Some(event) = rx.try_iter().last() {
@@ -284,14 +384,20 @@ impl Ui {
                 }
                 glib::ControlFlow::Continue
             });
-            let result = task.await.unwrap_or_else(|_| Err("Flash worker interrupted.".into()));
+            let result = task
+                .await
+                .unwrap_or_else(|_| Err("Flash worker interrupted.".into()));
             timer.remove();
             ui.busy.set(false);
             ui.update();
             match result {
                 Ok(()) => {
                     ui.progress.set_fraction(1.0);
-                    ui.hint.set_label(if verify { "Image written and verified." } else { "Image written and synced." });
+                    ui.hint.set_label(if verify {
+                        "Image written and verified."
+                    } else {
+                        "Image written and synced."
+                    });
                 }
                 Err(error) => {
                     ui.hint.set_label(&error);
@@ -302,12 +408,72 @@ impl Ui {
 
     fn show_progress(&self, event: Progress) {
         self.progress.set_fraction(event.percent() as f64 / 100.0);
-        self.hint.set_label(&format!("{} · {}%", event.stage.label(), event.percent()));
+        self.hint
+            .set_label(&format!("{} · {}%", event.stage.label(), event.percent()));
         if event.bytes_per_second > 0 {
-            let eta = event.total.saturating_sub(event.done).div_ceil(event.bytes_per_second);
-            self.status.set_label(&format!("{}/s · {} left", format_size(event.bytes_per_second), format_time(eta)));
+            let eta = event
+                .total
+                .saturating_sub(event.done)
+                .div_ceil(event.bytes_per_second);
+            self.status.set_label(&format!(
+                "{}/s · {} left",
+                format_size(event.bytes_per_second),
+                format_time(eta)
+            ));
         } else {
             self.status.set_label("");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flashbang::flash::Stage;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn controls_follow_drive_and_transfer_state() {
+        adw::init().unwrap();
+        let window = adw::ApplicationWindow::builder().build();
+        let ui = Ui::build(&window);
+        ui.update();
+        assert!(!ui.flash.is_sensitive());
+        let mut disk: Disk = serde_json::from_str(
+            r#"{"name":"test","path":"/dev/test","maj:min":"0:0","type":"disk",
+                "size":4096,"rm":true,"ro":false,"mountpoints":[null]}"#,
+        )
+        .unwrap();
+        disk.sequence = Some(7);
+        ui.disks.replace(vec![disk]);
+        ui.image.replace(Some(inspect_image("Cargo.toml").unwrap()));
+        ui.update();
+        assert!(ui.flash.is_sensitive());
+        ui.disks.borrow_mut()[0].ro = true;
+        ui.update();
+        assert!(!ui.flash.is_sensitive());
+        ui.disks.borrow_mut()[0].ro = false;
+        ui.disks.borrow_mut()[0].size = 1;
+        ui.update();
+        assert!(!ui.flash.is_sensitive());
+        ui.disks.borrow_mut()[0].size = 4096;
+        ui.busy.set(true);
+        ui.update();
+        assert!(!ui.flash.is_sensitive());
+        assert!(!ui.drives.is_sensitive());
+        assert!(!ui.verify.is_sensitive());
+        assert!(!ui.choose.is_sensitive());
+        assert!(!ui.refresh.is_sensitive());
+        ui.show_progress(Progress {
+            stage: Stage::Writing,
+            done: 1024,
+            total: 4096,
+            bytes_per_second: 1024,
+        });
+        assert_eq!(ui.progress.fraction(), 0.25);
+        assert!(ui.status.label().contains("3 s left"));
+        ui.busy.set(false);
+        ui.update();
+        assert!(ui.flash.is_sensitive());
     }
 }

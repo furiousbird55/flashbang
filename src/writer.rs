@@ -2,6 +2,7 @@
 use std::io::{Read, Write};
 
 pub(crate) const CHUNK: usize = 1024 * 1024;
+pub(crate) const VERIFY_CHUNK: usize = 256 * 1024;
 
 pub(crate) fn copy(
     mut source: impl Read,
@@ -10,12 +11,15 @@ pub(crate) fn copy(
     buffer: &mut [u8],
     mut progress: impl FnMut(u64),
 ) -> Result<(), String> {
+    assert!(!buffer.is_empty());
     let mut done = 0;
     while done < size {
         let n = (size - done).min(buffer.len() as u64) as usize;
-        source.read_exact(&mut buffer[..n])
+        source
+            .read_exact(&mut buffer[..n])
             .map_err(|e| format!("Cannot read image at byte {done}: {e}"))?;
-        target.write_all(&buffer[..n])
+        target
+            .write_all(&buffer[..n])
             .map_err(|e| format!("Cannot write at byte {done}: {e}"))?;
         done += n as u64;
         if done < size {
@@ -32,17 +36,27 @@ pub(crate) fn compare(
     buffer: &mut [u8],
     mut progress: impl FnMut(u64),
 ) -> Result<(), String> {
-    let mut actual = vec![0; buffer.len()];
+    let (buffer, actual) = buffer.split_at_mut(buffer.len() / 2);
+    assert!(!buffer.is_empty());
     let mut done = 0;
     while done < size {
         let n = (size - done).min(buffer.len() as u64) as usize;
-        source.read_exact(&mut buffer[..n])
+        source
+            .read_exact(&mut buffer[..n])
             .map_err(|e| format!("Cannot reread image at byte {done}: {e}"))?;
-        target.read_exact(&mut actual[..n])
+        target
+            .read_exact(&mut actual[..n])
             .map_err(|e| format!("Cannot read target at byte {done}: {e}"))?;
         if buffer[..n] != actual[..n] {
-            let offset = buffer[..n].iter().zip(&actual).position(|(a, b)| a != b).unwrap();
-            return Err(format!("Verification mismatch at byte {}", done + offset as u64));
+            let offset = buffer[..n]
+                .iter()
+                .zip(actual.iter())
+                .position(|(a, b)| a != b)
+                .unwrap();
+            return Err(format!(
+                "Verification mismatch at byte {}",
+                done + offset as u64
+            ));
         }
         done += n as u64;
         if done < size {
@@ -88,7 +102,9 @@ mod tests {
     fn partial_write_failure_does_not_report_completion() {
         let mut target = [0; 5];
         let mut events = Vec::new();
-        let result = copy(&b"12345678"[..], &mut target[..], 8, &mut [0; 4], |n| events.push(n));
+        let result = copy(&b"12345678"[..], &mut target[..], 8, &mut [0; 4], |n| {
+            events.push(n)
+        });
         assert!(result.is_err());
         assert_eq!(events, vec![4]);
     }
@@ -96,13 +112,19 @@ mod tests {
     #[test]
     #[ignore = "manual 256 MiB regular-file benchmark, no device access"]
     fn benchmark_buffers() {
-        use std::{fs, time::Instant};
         use std::io::Seek;
+        use std::{fs, time::Instant};
         let size = 256 * 1024 * 1024;
         let dir = std::env::temp_dir().join(format!("flashbang-bench-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let open = |name| fs::OpenOptions::new().create_new(true).read(true).write(true)
-            .open(dir.join(name)).unwrap();
+        let open = |name| {
+            fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(dir.join(name))
+                .unwrap()
+        };
         let mut src = open("image");
         let mut dest = open("target");
         let data = vec![0xa7; CHUNK];
@@ -120,9 +142,13 @@ mod tests {
             let write = start.elapsed();
             src.rewind().unwrap();
             dest.rewind().unwrap();
+            buf.resize(2 * kb * 1024, 0);
             let start = Instant::now();
             compare(&src, &dest, size as u64, &mut buf, |_| {}).unwrap();
-            println!("{kb} KiB chunks: copy+sync {write:?}, warm compare {:?}", start.elapsed());
+            println!(
+                "{kb} KiB chunks: copy+sync {write:?}, warm compare {:?}",
+                start.elapsed()
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }

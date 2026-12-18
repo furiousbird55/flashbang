@@ -50,7 +50,11 @@ fn run() -> Result<(), String> {
             }
             Some("--gui") if expected.is_none() => {
                 let mut number = || args.next()?.to_str()?.parse::<u64>().ok();
-                expected = Some((number().ok_or(USAGE)?, number().ok_or(USAGE)?, number().ok_or(USAGE)?));
+                expected = Some((
+                    number().ok_or(USAGE)?,
+                    number().ok_or(USAGE)?,
+                    args.next().ok_or(USAGE)?.into_string().map_err(|_| USAGE)?,
+                ));
             }
             _ if image.is_none() && !arg.to_string_lossy().starts_with('-') => {
                 image = Some(inspect_image(arg)?);
@@ -59,15 +63,20 @@ fn run() -> Result<(), String> {
         }
     }
 
-    if let Some((seq, size, bytes)) = expected {
+    if let Some((seq, size, stamp)) = expected {
         if image.is_some() || output.is_some() || !yes {
             return Err(USAGE.into());
         }
         // The unprivileged GUI opened this file. Never resolve a user-supplied
         // image path as root or require a second password prompt for verification.
-        let source = File::from(io::stdin().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?);
+        let source = File::from(
+            io::stdin()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?,
+        );
         let image = ImageFile::from_handle(Path::new("image"), &source)?;
-        if image.size_bytes != bytes {
+        if image.stamp() != stamp {
             return Err("Image changed before authentication completed.".into());
         }
         let target = Target {
@@ -76,7 +85,11 @@ fn run() -> Result<(), String> {
             size: Some(size),
         };
         return flash_device(&image, source, target, verify, |event| {
-            let _ = writeln!(io::stdout().lock(), "{}", serde_json::to_string(&event).unwrap());
+            let _ = writeln!(
+                io::stdout().lock(),
+                "{}",
+                serde_json::to_string(&event).unwrap()
+            );
         });
     }
 
@@ -87,16 +100,29 @@ fn run() -> Result<(), String> {
                 return Err("Refusing to overwrite a drive without --yes.".into());
             }
             let image = image.ok_or(USAGE)?;
-            let target = Target { path: &path, sequence: None, size: None };
+            let target = Target {
+                path: &path,
+                sequence: None,
+                size: None,
+            };
             flash_device(&image, image.open_checked()?, target, verify, report)
         }
         (None, None) if !verify && !yes => {
             if let Some(image) = &image {
-                println!("{}  {}", image.path.display(), format_size(image.size_bytes));
+                println!(
+                    "{}  {}",
+                    image.path.display(),
+                    format_size(image.size_bytes)
+                );
             }
             for disk in discover_disks()? {
-                println!("{}  {}  {}  {}", disk.path, disk.label(), format_size(disk.size),
-                    disk.decision(image.as_ref().map(|i| i.size_bytes)).label());
+                println!(
+                    "{}  {}  {}  {}",
+                    disk.path,
+                    disk.label(),
+                    format_size(disk.size),
+                    disk.decision(image.as_ref().map(|i| i.size_bytes)).label()
+                );
                 for (device, path) in disk.mounts() {
                     println!("  {device} at {path}");
                 }
@@ -108,7 +134,13 @@ fn run() -> Result<(), String> {
 }
 
 fn report(event: Progress) {
-    let _ = writeln!(io::stdout().lock(), "{}  {}%  {}/{}  {}/s",
-        event.stage.label(), event.percent(), format_size(event.done),
-        format_size(event.total), format_size(event.bytes_per_second));
+    let _ = writeln!(
+        io::stdout().lock(),
+        "{}  {}%  {}/{}  {}/s",
+        event.stage.label(),
+        event.percent(),
+        format_size(event.done),
+        format_size(event.total),
+        format_size(event.bytes_per_second)
+    );
 }

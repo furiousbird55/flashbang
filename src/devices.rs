@@ -80,7 +80,10 @@ impl Disk {
             return FlashDecision::UnknownIdentity;
         }
         // Never try to dismantle a storage stack or unmount system filesystems.
-        if self.children.iter().any(|c| c.kind != "part" || !c.children.is_empty())
+        if self
+            .children
+            .iter()
+            .any(|c| c.kind != "part" || !c.children.is_empty())
             || self.mounts().any(|(_, path)| !user_mount(path))
         {
             return FlashDecision::InUse;
@@ -95,9 +98,10 @@ impl Disk {
 
     pub fn mounts(&self) -> impl Iterator<Item = (&str, &str)> {
         self.children.iter().chain([self]).flat_map(|node| {
-            node.mountpoints.iter().flatten().map(move |path| {
-                (node.path.as_str(), path.as_str())
-            })
+            node.mountpoints
+                .iter()
+                .flatten()
+                .map(move |path| (node.path.as_str(), path.as_str()))
         })
     }
 
@@ -111,9 +115,9 @@ impl Disk {
 
 fn user_mount(path: &str) -> bool {
     let path = Path::new(path);
-    ["/media", "/run/media", "/mnt"].iter().any(|base| {
-        path.starts_with(base) && path != Path::new(base)
-    })
+    ["/media", "/run/media", "/mnt"]
+        .iter()
+        .any(|base| path.starts_with(base) && path != Path::new(base))
 }
 
 fn disk_sequence(name: &str) -> Option<u64> {
@@ -141,7 +145,10 @@ pub fn discover_disks() -> Result<Vec<Disk>, String> {
         .output()
         .map_err(|e| format!("Cannot start lsblk: {e}"))?;
     if !output.status.success() {
-        return Err(format!("Device scan failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        return Err(format!(
+            "Device scan failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
     let mut parsed: Output = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("Cannot read lsblk output: {e}"))?;
@@ -159,12 +166,15 @@ mod tests {
     use super::*;
 
     fn drive() -> Disk {
-        let mut disk: Disk = serde_json::from_str(r#"{
+        let mut disk: Disk = serde_json::from_str(
+            r#"{
             "name":"sdb","path":"/dev/sdb","maj:min":"8:16","type":"disk",
             "size":4096,"rm":true,"ro":false,"mountpoints":[null],
             "children":[{"name":"sdb1","path":"/dev/sdb1","maj:min":"8:17",
             "type":"part","size":2048,"rm":true,"ro":false,"mountpoints":[null]}]
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         disk.sequence = Some(5);
         disk
     }

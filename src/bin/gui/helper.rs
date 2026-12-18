@@ -14,16 +14,24 @@ struct Helper {
 
 impl Helper {
     fn locate() -> Result<Self, String> {
-        let path = env::current_exe().map_err(|e| e.to_string())?.with_file_name("flashbang");
+        let path = env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("flashbang");
         if !path.is_file() {
             return Err("Missing flashbang helper. Build or install both binaries.".into());
         }
-        let mut helper = Self { path, temporary: None };
+        let mut helper = Self {
+            path,
+            temporary: None,
+        };
         // A root process cannot normally traverse the AppImage FUSE mount.
         // Only stage the helper for that case, in a fresh private directory.
         if env::var_os("APPDIR").is_some_and(|dir| helper.path.starts_with(dir)) {
-            let dir = env::temp_dir().join(format!("flashbang-{}", gtk::glib::uuid_string_random()));
-            fs::DirBuilder::new().mode(0o700).create(&dir)
+            let dir =
+                env::temp_dir().join(format!("flashbang-{}", gtk::glib::uuid_string_random()));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
                 .map_err(|e| format!("Cannot stage AppImage helper: {e}"))?;
             let staged = dir.join("flashbang");
             helper.temporary = Some(dir);
@@ -43,16 +51,22 @@ impl Drop for Helper {
     }
 }
 
-pub fn run(image: ImageFile, disk: Disk, verify: bool, mut progress: impl FnMut(Progress)) -> Result<(), String> {
+pub fn run(
+    image: ImageFile,
+    disk: Disk,
+    verify: bool,
+    mut progress: impl FnMut(Progress),
+) -> Result<(), String> {
     let source = image.open_checked()?;
     let helper = Helper::locate()?;
     let mut command = Command::new("/usr/bin/pkexec");
-    command.arg("--disable-internal-agent")
+    command
+        .arg("--disable-internal-agent")
         .arg(&helper.path)
         .arg("--gui")
         .arg(disk.sequence.ok_or("Missing disk identity")?.to_string())
         .arg(disk.size.to_string())
-        .arg(image.size_bytes.to_string())
+        .arg(image.stamp())
         .arg("--write-device")
         .arg(&disk.path)
         .arg("--yes")
@@ -62,7 +76,9 @@ pub fn run(image: ImageFile, disk: Disk, verify: bool, mut progress: impl FnMut(
     if verify {
         command.arg("--verify");
     }
-    let mut child = command.spawn().map_err(|e| format!("Cannot start pkexec: {e}"))?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Cannot start pkexec: {e}"))?;
     let stderr = child.stderr.take().unwrap();
     let errors = thread::spawn(move || {
         let mut message = String::new();
@@ -75,7 +91,10 @@ pub fn run(image: ImageFile, disk: Disk, verify: bool, mut progress: impl FnMut(
         message
     });
     let mut finished = false;
-    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+    for line in BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+    {
         if let Ok(event) = serde_json::from_str::<Progress>(&line) {
             if event.stage == Stage::Finished {
                 finished = true;
