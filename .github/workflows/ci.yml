@@ -1,0 +1,39 @@
+name: Linux checks
+
+on:
+  push:
+    branches: [main, 'development/**']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build and display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev xvfb xauth
+          rustup default stable
+          rustup component add clippy rustfmt
+      - run: cargo test --locked --all-targets
+      - run: cargo clippy --locked --all-targets
+      - run: cargo build --locked --bins
+      - name: Smoke test GTK startup
+        run: |
+          GTK_A11Y=none GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- timeout 5s target/debug/flashbang-gui || test "$?" -eq 124
+      - run: cargo fmt --all -- --check
