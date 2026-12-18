@@ -286,14 +286,8 @@ impl Ui {
     }
 
     fn set_disks(&self, disks: Vec<Disk>) {
-        let previous = self.selected();
-        let selection = match previous {
-            Some(old) => disks
-                .iter()
-                .position(|d| d.path == old.path && d.sequence == old.sequence)
-                .map_or(0, |i| i + 1),
-            None => usize::from(disks.len() == 1),
-        };
+        // Position zero is always a prompt. Even a single drive needs an
+        // explicit choice after each scan.
         let mut labels = vec![if disks.is_empty() {
             "No removable drives".to_owned()
         } else {
@@ -307,7 +301,7 @@ impl Ui {
         self.disks.replace(disks);
         let names: Vec<_> = labels.iter().map(String::as_str).collect();
         self.drives.set_model(Some(&gtk::StringList::new(&names)));
-        self.drives.set_selected(selection as u32);
+        self.drives.set_selected(0);
     }
 
     fn pick(self: &Rc<Self>) {
@@ -485,11 +479,22 @@ mod tests {
         )
         .unwrap();
         disk.sequence = Some(7);
-        ui.set_disks(vec![disk.clone(), disk.clone()]);
+        ui.set_disks(vec![disk.clone()]);
         ui.select_image(Some(gio::File::for_path("Cargo.toml")));
+        assert!(ui.selected().is_none());
+        assert!(!ui.flash.is_sensitive());
+        ui.set_disks(vec![disk.clone(), disk.clone()]);
         assert!(!ui.flash.is_sensitive());
         ui.drives.set_selected(1);
         assert!(ui.flash.is_sensitive());
+        ui.confirm();
+        let dialog = gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::MessageDialog>().ok())
+            .expect("erase confirmation");
+        assert!(dialog.is_modal());
+        dialog.response(gtk::ResponseType::Cancel);
+        assert!(!ui.busy.get());
         disk.sequence = Some(8);
         ui.set_disks(vec![disk]);
         assert!(!ui.flash.is_sensitive());
