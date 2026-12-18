@@ -2,13 +2,14 @@
 
 ## Automated checks
 
-Run these from the repository root. No USB drive or administrator privileges are needed.
+Run these from the repository root. No USB drive or administrator privileges are needed. The last command requires Xvfb, xauth and dbus-run-session.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 cargo test --locked --no-default-features
+GTK_A11Y=none xvfb-run -a dbus-run-session -- cargo test --locked --bin flashbang-gui -- --ignored
 ```
 
 For a local throughput comparison, run the ignored test below. It creates two 256 MiB temporary files, performs a forward and reverse sweep of buffer sizes and removes the files on success. Allow at least 512 MiB of free temporary storage. The copy timing includes sync. The comparison reads warm files, so do not extrapolate its speed to USB hardware.

@@ -30,7 +30,7 @@ This README describes the source tree. Published AppImages may have an older int
 Use current stable Rust with Cargo, Linux with disk sequence support (5.15 or newer recommended), util-linux with `lsblk` JSON and `MOUNTPOINTS`, and a desktop Polkit agent. On Ubuntu 24.04 install the native build and runtime dependencies with
 
 ```sh
-sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev util-linux mount pkexec
+sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev adwaita-icon-theme librsvg2-common util-linux mount pkexec
 git clone https://github.com/furiousbird55/flashbang.git
 cd flashbang
 cargo build --locked --release --bins

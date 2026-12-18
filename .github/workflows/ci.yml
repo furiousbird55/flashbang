@@ -54,7 +54,7 @@ jobs:
       - name: Install build and display dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev xvfb xauth imagemagick adwaita-icon-theme fonts-cantarell
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev xvfb xauth imagemagick adwaita-icon-theme librsvg2-common fonts-cantarell
           rustup default stable
           rustup component add clippy
       - run: cargo test --locked --all-targets
