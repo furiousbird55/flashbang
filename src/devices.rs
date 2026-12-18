@@ -1,249 +1,204 @@
 use serde::Deserialize;
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Disk {
     pub name: String,
     pub path: String,
-    pub size_bytes: u64,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "maj:min")]
+    pub number: String,
+    pub size: u64,
     pub model: Option<String>,
-    pub transport: Option<String>,
-    pub removable: bool,
-    pub read_only: bool,
-    pub mountpoints: Vec<String>,
-    pub children: Vec<DiskChild>,
-}
-
-#[derive(Debug, Clone)]
-pub struct DiskChild {
-    pub name: String,
-    pub path: String,
-    pub device_type: String,
-    pub size_bytes: u64,
-    pub mountpoints: Vec<String>,
-    pub children: Vec<DiskChild>,
-}
-
-#[derive(Debug, Clone)]
-pub struct MountedFilesystem {
-    pub device_path: String,
-    pub mountpoint: String,
+    pub tran: Option<String>,
+    pub rm: bool,
+    pub ro: bool,
+    mountpoints: Vec<Option<String>>,
+    #[serde(default)]
+    children: Vec<Disk>,
+    #[serde(skip)]
+    pub sequence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashDecision {
-    ReadyToFlash,
-    NeedsUnmount,
-    NoImageSelected,
-    ImageTooLarge,
+    Ready,
+    Unmount,
+    NoImage,
+    TooLarge,
     ReadOnly,
-    HiddenByDefault,
+    Internal,
+    InUse,
+    UnknownIdentity,
+    NoMedia,
 }
 
 impl FlashDecision {
-    pub fn label(&self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            FlashDecision::ReadyToFlash => "ready to flash",
-            FlashDecision::NeedsUnmount => "needs unmount first",
-            FlashDecision::NoImageSelected => "no image selected",
-            FlashDecision::ImageTooLarge => "image too large",
-            FlashDecision::ReadOnly => "read-only",
-            FlashDecision::HiddenByDefault => "hidden by default",
+            Self::Ready => "Ready to flash",
+            Self::Unmount => "Mounted volumes will be unmounted before writing",
+            Self::NoImage => "Choose an image to continue",
+            Self::TooLarge => "The image is larger than this drive",
+            Self::ReadOnly => "This drive is read-only",
+            Self::Internal => "Only removable drives are supported",
+            Self::InUse => "System mount, swap, mapped volume or non-standard mount in use",
+            Self::UnknownIdentity => "Cannot confirm drive identity. Check Linux diskseq support",
+            Self::NoMedia => "No media in this drive",
         }
     }
 
-    pub fn suggested_action(&self) -> &'static str {
-        match self {
-            FlashDecision::ReadyToFlash => "Flash",
-            FlashDecision::NeedsUnmount => "Prepare & Flash",
-            FlashDecision::NoImageSelected => "Choose image",
-            FlashDecision::ImageTooLarge => "Choose smaller image",
-            FlashDecision::ReadOnly => "Cannot flash",
-            FlashDecision::HiddenByDefault => "Hidden",
-        }
+    pub fn allowed(self) -> bool {
+        matches!(self, Self::Ready | Self::Unmount)
     }
 }
 
 impl Disk {
-    pub fn flash_decision(&self, image_size_bytes: Option<u64>) -> FlashDecision {
-        if !self.removable {
-            return FlashDecision::HiddenByDefault;
+    pub fn label(&self) -> String {
+        let model = self.model.as_deref().unwrap_or("").trim();
+        if model.is_empty() {
+            self.name.clone()
+        } else {
+            model.to_owned()
         }
+    }
 
-        if self.read_only {
+    pub fn decision(&self, image_size: Option<u64>) -> FlashDecision {
+        if self.kind != "disk" || !self.rm {
+            return FlashDecision::Internal;
+        }
+        if self.ro {
             return FlashDecision::ReadOnly;
         }
-
-        let Some(image_size_bytes) = image_size_bytes else {
-            return FlashDecision::NoImageSelected;
-        };
-
-        if image_size_bytes > self.size_bytes {
-            return FlashDecision::ImageTooLarge;
+        if self.size == 0 {
+            return FlashDecision::NoMedia;
         }
-
-        if self.has_mounts() {
-            return FlashDecision::NeedsUnmount;
+        if self.sequence.is_none() {
+            return FlashDecision::UnknownIdentity;
         }
-
-        FlashDecision::ReadyToFlash
-    }
-
-    pub fn size_gib(&self) -> f64 {
-        self.size_bytes as f64 / 1024.0 / 1024.0 / 1024.0
-    }
-
-    pub fn model_label(&self) -> &str {
-        self.model.as_deref().unwrap_or("unknown model")
-    }
-
-    pub fn transport_label(&self) -> &str {
-        self.transport.as_deref().unwrap_or("unknown transport")
-    }
-
-    pub fn has_mounts(&self) -> bool {
-        !self.mounted_filesystems().is_empty()
-    }
-
-    pub fn mounted_filesystems(&self) -> Vec<MountedFilesystem> {
-        let mut mounted = Vec::new();
-
-        for mountpoint in &self.mountpoints {
-            mounted.push(MountedFilesystem {
-                device_path: self.path.clone(),
-                mountpoint: mountpoint.clone(),
-            });
+        // Never try to dismantle a storage stack or unmount system filesystems.
+        if self.children.iter().any(|c| c.kind != "part" || !c.children.is_empty())
+            || self.mounts().any(|(_, path)| !user_mount(path))
+        {
+            return FlashDecision::InUse;
         }
-
-        for child in &self.children {
-            child.collect_mounted_filesystems(&mut mounted);
+        match image_size {
+            None | Some(0) => FlashDecision::NoImage,
+            Some(size) if size > self.size => FlashDecision::TooLarge,
+            _ if self.mounts().next().is_some() => FlashDecision::Unmount,
+            _ => FlashDecision::Ready,
         }
+    }
 
-        mounted
+    pub fn mounts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.children.iter().chain([self]).flat_map(|node| {
+            node.mountpoints.iter().flatten().map(move |path| {
+                (node.path.as_str(), path.as_str())
+            })
+        })
+    }
+
+    pub(crate) fn check_sequence(&self, expected: u64) -> Result<(), String> {
+        if self.sequence != Some(expected) || disk_sequence(&self.name) != Some(expected) {
+            return Err("The selected drive changed. Refresh and select it again.".into());
+        }
+        Ok(())
     }
 }
 
-impl DiskChild {
-    pub fn size_gib(&self) -> f64 {
-        self.size_bytes as f64 / 1024.0 / 1024.0 / 1024.0
-    }
-
-    fn collect_mounted_filesystems(&self, mounted: &mut Vec<MountedFilesystem>) {
-        for mountpoint in &self.mountpoints {
-            mounted.push(MountedFilesystem {
-                device_path: self.path.clone(),
-                mountpoint: mountpoint.clone(),
-            });
-        }
-
-        for child in &self.children {
-            child.collect_mounted_filesystems(mounted);
-        }
-    }
+fn user_mount(path: &str) -> bool {
+    let path = Path::new(path);
+    ["/media", "/run/media", "/mnt"].iter().any(|base| {
+        path.starts_with(base) && path != Path::new(base)
+    })
 }
 
-#[derive(Debug, Deserialize)]
-struct LsblkOutput {
-    blockdevices: Vec<LsblkDevice>,
+fn disk_sequence(name: &str) -> Option<u64> {
+    fs::read_to_string(format!("/sys/block/{name}/diskseq"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
-#[derive(Debug, Deserialize)]
-struct LsblkDevice {
-    name: String,
-    path: Option<String>,
-    rm: Option<bool>,
-    size: Option<u64>,
-    ro: Option<bool>,
-    model: Option<String>,
-    tran: Option<String>,
-    mountpoints: Option<Vec<Option<String>>>,
-    children: Option<Vec<LsblkDevice>>,
-
-    #[serde(rename = "type")]
-    device_type: String,
+#[derive(Deserialize)]
+struct Output {
+    blockdevices: Vec<Disk>,
 }
 
 pub fn discover_disks() -> Result<Vec<Disk>, String> {
-    let output = Command::new("lsblk")
+    let output = Command::new("/usr/bin/lsblk")
         .args([
             "--json",
             "--bytes",
+            "--tree",
             "--output",
-            "NAME,PATH,SIZE,RM,RO,TYPE,MODEL,TRAN,MOUNTPOINTS",
+            "NAME,PATH,MAJ:MIN,SIZE,RM,RO,TYPE,MODEL,TRAN,MOUNTPOINTS",
         ])
         .output()
-        .map_err(|error| format!("failed to run lsblk: {error}"))?;
-
+        .map_err(|e| format!("Cannot start lsblk: {e}"))?;
     if !output.status.success() {
-        return Err(format!("lsblk failed with status: {}", output.status));
+        return Err(format!("Device scan failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let mut parsed: Output = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Cannot read lsblk output: {e}"))?;
+    parsed.blockdevices.retain(|d| d.kind == "disk");
+    for disk in &mut parsed.blockdevices {
+        if disk.rm {
+            disk.sequence = disk_sequence(&disk.name);
+        }
+    }
+    Ok(parsed.blockdevices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drive() -> Disk {
+        let mut disk: Disk = serde_json::from_str(r#"{
+            "name":"sdb","path":"/dev/sdb","maj:min":"8:16","type":"disk",
+            "size":4096,"rm":true,"ro":false,"mountpoints":[null],
+            "children":[{"name":"sdb1","path":"/dev/sdb1","maj:min":"8:17",
+            "type":"part","size":2048,"rm":true,"ro":false,"mountpoints":[null]}]
+        }"#).unwrap();
+        disk.sequence = Some(5);
+        disk
     }
 
-    let parsed: LsblkOutput = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("failed to parse lsblk JSON: {error}"))?;
-
-    let disks = parsed
-        .blockdevices
-        .into_iter()
-        .filter(|device| device.device_type == "disk")
-        .map(convert_disk)
-        .collect();
-
-    Ok(disks)
-}
-
-fn convert_disk(device: LsblkDevice) -> Disk {
-    let name = device.name;
-    let path = device.path.unwrap_or_else(|| format!("/dev/{name}"));
-
-    Disk {
-        name,
-        path,
-        size_bytes: device.size.unwrap_or(0),
-        model: clean_optional_text(device.model),
-        transport: clean_optional_text(device.tran),
-        removable: device.rm.unwrap_or(false),
-        read_only: device.ro.unwrap_or(true),
-        mountpoints: clean_mountpoints(device.mountpoints),
-        children: device
-            .children
-            .unwrap_or_default()
-            .into_iter()
-            .map(convert_child)
-            .collect(),
+    #[test]
+    fn checks_capacity_and_target_flags() {
+        let mut disk = drive();
+        assert_eq!(disk.decision(None), FlashDecision::NoImage);
+        assert_eq!(disk.decision(Some(4096)), FlashDecision::Ready);
+        assert_eq!(disk.decision(Some(4097)), FlashDecision::TooLarge);
+        disk.ro = true;
+        assert_eq!(disk.decision(Some(1)), FlashDecision::ReadOnly);
+        disk.rm = false;
+        assert_eq!(disk.decision(Some(1)), FlashDecision::Internal);
     }
-}
 
-fn convert_child(device: LsblkDevice) -> DiskChild {
-    let name = device.name;
-    let path = device.path.unwrap_or_else(|| format!("/dev/{name}"));
-
-    DiskChild {
-        name,
-        path,
-        device_type: device.device_type,
-        size_bytes: device.size.unwrap_or(0),
-        mountpoints: clean_mountpoints(device.mountpoints),
-        children: device
-            .children
-            .unwrap_or_default()
-            .into_iter()
-            .map(convert_child)
-            .collect(),
+    #[test]
+    fn refuses_ambiguous_or_replaced_drives() {
+        let mut disk = drive();
+        assert!(disk.check_sequence(6).is_err());
+        disk.sequence = None;
+        assert_eq!(disk.decision(Some(1)), FlashDecision::UnknownIdentity);
     }
-}
 
-fn clean_optional_text(value: Option<String>) -> Option<String> {
-    value
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
-}
-
-fn clean_mountpoints(value: Option<Vec<Option<String>>>) -> Vec<String> {
-    value
-        .unwrap_or_default()
-        .into_iter()
-        .flatten()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
-        .collect()
+    #[test]
+    fn protects_system_mounts_and_stacked_devices() {
+        let mut disk = drive();
+        for path in ["/", "/boot/efi", "/home", "[SWAP]", "/media-other/disk"] {
+            disk.children[0].mountpoints = vec![Some(path.into())];
+            assert_eq!(disk.decision(Some(2)), FlashDecision::InUse);
+        }
+        disk.children[0].mountpoints = vec![Some("/run/media/user/USB".into())];
+        assert_eq!(disk.decision(Some(2)), FlashDecision::Unmount);
+        disk.children[0].children.push(drive());
+        assert_eq!(disk.decision(Some(2)), FlashDecision::InUse);
+    }
 }

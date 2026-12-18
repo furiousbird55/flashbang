@@ -1,120 +1,226 @@
-// FLASHBANG_FLASH_WORKFLOW_V1
-
-use crate::devices::{FlashDecision, discover_disks};
+use crate::devices::{Disk, FlashDecision, discover_disks};
 use crate::images::ImageFile;
-use crate::writer::{
-    ExecutionMode, VerifyProgress, WriteProgress, build_write_plan, run_preparation_steps,
-    verify_image_against_device, write_image_to_device,
-};
+use crate::writer;
+use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
-pub struct FlashRequest {
-    pub image: ImageFile,
-    pub target_path: String,
-    pub verify_after_write: bool,
-}
-
-#[derive(Debug, Clone)]
-pub enum FlashEvent {
-    PlanBuilt {
-        target_path: String,
-        target_model: String,
-        target_size_bytes: u64,
-        decision: FlashDecision,
-        execution_mode: ExecutionMode,
-        verify_after_write: bool,
-    },
-    Preparing {
-        step_label: String,
-    },
-    PreparationFinished,
-    Writing {
-        progress: WriteProgress,
-    },
-    WriteFinished,
-    Verifying {
-        progress: VerifyProgress,
-    },
-    VerifyFinished,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stage {
+    Preparing,
+    Writing,
+    Syncing,
+    Verifying,
     Finished,
 }
 
-pub fn flash_image_to_device(
-    request: FlashRequest,
-    mut on_event: impl FnMut(FlashEvent),
-) -> Result<(), String> {
-    let disks = discover_disks()?;
+impl Stage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preparing => "Unmounting volumes",
+            Self::Writing => "Writing image",
+            Self::Syncing => "Syncing to disk",
+            Self::Verifying => "Verifying image",
+            Self::Finished => "Finished",
+        }
+    }
+}
 
-    let Some(disk) = disks.iter().find(|disk| disk.path == request.target_path) else {
-        return Err(format!(
-            "target device was not found by Flashbang: {}",
-            request.target_path
-        ));
-    };
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Progress {
+    pub stage: Stage,
+    pub done: u64,
+    pub total: u64,
+    pub bytes_per_second: u64,
+}
 
-    let plan = build_write_plan(&request.image, disk);
+impl Progress {
+    pub fn percent(self) -> u64 {
+        match self.stage {
+            Stage::Finished => 100,
+            Stage::Syncing => 99,
+            _ => ((self.done as u128 * 100 / self.total.max(1) as u128) as u64).min(99),
+        }
+    }
+}
 
-    on_event(FlashEvent::PlanBuilt {
-        target_path: plan.target_path.clone(),
-        target_model: plan.target_model.clone(),
-        target_size_bytes: plan.target_size_bytes,
-        decision: plan.decision,
-        execution_mode: plan.execution_mode,
-        verify_after_write: request.verify_after_write,
-    });
+struct Reporter<F> {
+    emit: F,
+    total: u64,
+    started: Instant,
+    last: Instant,
+}
 
-    if !plan.execution_mode.can_eventually_write() {
-        return Err("this target is not writable in its current state".to_string());
+impl<F: FnMut(Progress)> Reporter<F> {
+    fn new(total: u64, emit: F) -> Self {
+        let now = Instant::now();
+        Self { total, emit, started: now, last: now }
     }
 
-    for step in &plan.preparation_steps {
-        on_event(FlashEvent::Preparing {
-            step_label: step.label(),
+    fn stage(&mut self, stage: Stage) {
+        self.started = Instant::now();
+        self.last = self.started;
+        (self.emit)(Progress {
+            stage,
+            done: if stage == Stage::Finished { self.total } else { 0 },
+            total: self.total,
+            bytes_per_second: 0,
         });
-
-        run_preparation_steps(std::slice::from_ref(step))?;
     }
 
-    if !plan.preparation_steps.is_empty() {
-        on_event(FlashEvent::PreparationFinished);
+    fn update(&mut self, stage: Stage, done: u64) {
+        let now = Instant::now();
+        if now.duration_since(self.last) >= Duration::from_millis(125) {
+            self.last = now;
+            (self.emit)(Progress {
+                stage,
+                done,
+                total: self.total,
+                bytes_per_second: (done as f64 / now.duration_since(self.started).as_secs_f64()) as u64,
+            });
+        }
     }
+}
 
-    let refreshed_disks = discover_disks()?;
+pub fn copy_to_file(
+    image: &ImageFile,
+    path: &Path,
+    verify: bool,
+    emit: impl FnMut(Progress),
+) -> Result<(), String> {
+    let source = image.open_checked()?;
+    // Even when invoked via sudo, never truncate a device, symlink or existing file.
+    let target = OpenOptions::new()
+        .create_new(true)
+        .mode(0o600)
+        .write(true)
+        .read(verify)
+        .open(path)
+        .map_err(|e| format!("Choose a new output file: {e}"))?;
+    transfer(image, source, target, verify, Reporter::new(image.size_bytes, emit))
+}
 
-    let Some(refreshed_disk) = refreshed_disks
-        .iter()
-        .find(|disk| disk.path == request.target_path)
-    else {
-        return Err(format!(
-            "target disappeared after preparation: {}",
-            request.target_path
-        ));
-    };
+pub struct Target<'a> {
+    pub path: &'a str,
+    pub sequence: Option<u64>,
+    pub size: Option<u64>,
+}
 
-    let refreshed_decision = refreshed_disk.flash_decision(Some(request.image.size_bytes));
-
-    if refreshed_decision != FlashDecision::ReadyToFlash {
-        return Err(format!(
-            "target is still not ready after preparation: {}",
-            refreshed_decision.label()
-        ));
+pub fn flash_device(
+    image: &ImageFile,
+    source: File,
+    target: Target<'_>,
+    verify: bool,
+    emit: impl FnMut(Progress),
+) -> Result<(), String> {
+    image.check(&source)?;
+    let disk = find_disk(target.path)?;
+    let decision = disk.decision(Some(image.size_bytes));
+    if !decision.allowed() {
+        return Err(decision.label().into());
     }
+    let seq = target.sequence.or(disk.sequence).ok_or("Missing disk sequence")?;
+    disk.check_sequence(seq)?;
+    if target.size.is_some_and(|size| size != disk.size) {
+        return Err("The drive capacity changed. Refresh and try again.".into());
+    }
+    let mut reporter = Reporter::new(image.size_bytes, emit);
+    if decision == FlashDecision::Unmount {
+        reporter.stage(Stage::Preparing);
+        // Keep the source open throughout. A normal unmount must succeed even
+        // when the user selected an image stored on the target itself.
+        for (device, _) in disk.mounts() {
+            disk.check_sequence(seq)?;
+            let output = Command::new("/usr/bin/umount")
+                .args(["--internal-only", "--", device])
+                .output()
+                .map_err(|e| format!("Cannot run umount: {e}"))?;
+            if !output.status.success() {
+                return Err(format!("Close files on {device} and retry. {}", String::from_utf8_lossy(&output.stderr).trim()));
+            }
+        }
+        let refreshed = find_disk(target.path)?;
+        refreshed.check_sequence(seq)?;
+        if refreshed.decision(Some(image.size_bytes)) != FlashDecision::Ready
+            || refreshed.number != disk.number || refreshed.size != disk.size
+        {
+            return Err("Drive changed or is still in use. Refresh and try again.".into());
+        }
+    }
+    let device = open_device(&disk, seq, verify)?;
+    transfer(image, source, device, verify, reporter)
+}
 
-    write_image_to_device(&request.image, request.target_path.as_str(), |progress| {
-        on_event(FlashEvent::Writing { progress });
+fn find_disk(path: &str) -> Result<Disk, String> {
+    discover_disks()?.into_iter().find(|disk| disk.path == path)
+        .ok_or_else(|| format!("{path} was not found. Refresh the drive list."))
+}
+
+fn open_device(disk: &Disk, expected: u64, verify: bool) -> Result<File, String> {
+    let mut file = OpenOptions::new()
+        .read(verify)
+        .write(true)
+        .custom_flags(libc::O_EXCL | libc::O_NOFOLLOW)
+        .open(&disk.path)
+        .map_err(|e| format!("Cannot exclusively open {}: {e}", disk.path))?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    let dev = metadata.rdev();
+    let number = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    if !metadata.file_type().is_block_device() || number != disk.number {
+        return Err("Target is not the selected block device.".into());
+    }
+    let mut seq = 0u64;
+    // SAFETY: Linux BLKGETDISKSEQ writes one u64 to our live output pointer.
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::_IOR::<u64>(0x12, 128), &mut seq) };
+    if result < 0 {
+        return Err(format!("Cannot confirm drive identity: {}", io::Error::last_os_error()));
+    }
+    if seq != expected || file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())? != disk.size {
+        return Err("Drive changed before writing. Refresh and try again.".into());
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+fn transfer(
+    image: &ImageFile,
+    mut source: File,
+    mut target: File,
+    verify: bool,
+    mut reporter: Reporter<impl FnMut(Progress)>,
+) -> Result<(), String> {
+    source.rewind().map_err(|e| e.to_string())?;
+    image.check(&source)?;
+    let mut buffer = vec![0; writer::CHUNK];
+    reporter.stage(Stage::Writing);
+    writer::copy(&source, &target, image.size_bytes, &mut buffer, |done| {
+        reporter.update(Stage::Writing, done)
     })?;
+    reporter.stage(Stage::Syncing);
+    target.sync_all().map_err(|e| format!("Cannot sync target: {e}"))?;
+    image.check(&source)?;
 
-    on_event(FlashEvent::WriteFinished);
-
-    if request.verify_after_write {
-        verify_image_against_device(&request.image, request.target_path.as_str(), |progress| {
-            on_event(FlashEvent::Verifying { progress });
+    if verify {
+        reporter.stage(Stage::Verifying);
+        if target.metadata().map_err(|e| e.to_string())?.file_type().is_block_device() {
+            // SAFETY: Linux BLKFLSBUF takes no pointer. Invalidate the block
+            // cache after fsync so the comparison reads back from the device.
+            if unsafe { libc::ioctl(target.as_raw_fd(), libc::_IO(0x12, 97), 0) } < 0 {
+                return Err(format!("Cannot clear drive cache for verification: {}", io::Error::last_os_error()));
+            }
+        }
+        source.rewind().map_err(|e| e.to_string())?;
+        target.rewind().map_err(|e| e.to_string())?;
+        writer::compare(&source, &target, image.size_bytes, &mut buffer, |done| {
+            reporter.update(Stage::Verifying, done)
         })?;
-
-        on_event(FlashEvent::VerifyFinished);
+        image.check(&source)?;
     }
-
-    on_event(FlashEvent::Finished);
-
+    reporter.stage(Stage::Finished);
     Ok(())
 }

@@ -21,7 +21,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_TERM_COLOR: never
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Install build and display dependencies
@@ -30,10 +30,19 @@ jobs:
           sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev xvfb xauth
           rustup default stable
           rustup component add clippy rustfmt
+      - name: Check standalone CLI and file transfers
+        run: |
+          cargo test --locked --no-default-features
+          cargo run --locked --no-default-features --bin flashbang
+          cargo test --locked --release --no-default-features --lib benchmark_buffers -- --ignored --nocapture
       - run: cargo test --locked --all-targets
       - run: cargo clippy --locked --all-targets
       - run: cargo build --locked --bins
       - name: Smoke test GTK startup
         run: |
           GTK_A11Y=none GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- timeout 5s target/debug/flashbang-gui || test "$?" -eq 124
-      - run: cargo fmt --all -- --check
+      - name: Check formatting
+        if: always()
+        run: |
+          cargo fmt --all
+          git diff --exit-code
